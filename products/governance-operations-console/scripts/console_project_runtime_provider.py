@@ -10,7 +10,7 @@ import threading
 from agent_source_instance import digest, invalid_constant, strict_object
 from console_project_preview import ProjectPreview
 from console_project_runtime_driver import K3sProjectClient, ProjectSandboxDriver
-from console_project_runtime_operations import ProjectRuntimeError, ProjectRuntimeOperations
+from console_project_runtime_operations import ProjectRuntimeError, ProjectRuntimeOperations, identifier
 from console_project_runtime_sandbox import SandboxRecipe, WorkloadLimits
 from console_project_runtime_setup import scope_key
 from console_project_runtime_snapshot import bounded_file, directory_fd, matches_digest
@@ -77,18 +77,24 @@ class ProjectRuntimeProvider:
                 record = json.loads(raw, object_pairs_hook=strict_object, parse_constant=invalid_constant)
             except (OSError, ValueError) as error:
                 raise ProjectRuntimeError("The current Platform project admission is unavailable.") from error
+            subject = record.get("subject") if isinstance(record, dict) else None
             if (not isinstance(record, dict) or record.get("scope") != scope or record.get("security_decision_digest") != security_digest
                     or record.get("visibility") != "internal" or record.get("lane") != "local-dev-integration"
-                    or not isinstance(record.get("project_ref"), str) or not isinstance(record.get("subject"), dict)
+                    or not identifier(record.get("project_ref"))
+                    or not isinstance(subject, dict) or subject.keys() != {"kind", "ref"}
+                    or subject["kind"] not in ("prototype", "delivery") or not identifier(subject["ref"])
                     or type(record.get("data_mib")) is not int or not 0 <= record["data_mib"] <= recipe.storage_mib):
                 raise ProjectRuntimeError("Project admission does not match this exact local Dev Integration scope.")
             return record
 
-        def authorize(record):
+        def authorize(record, *, retained):
             binding = record["binding"]
             admission = admitted(binding["scope"])
-            if admission["project_ref"] != binding["project_ref"] or admission["subject"] != binding["subject"]:
-                raise ProjectRuntimeError("Project runtime authority changed before dispatch.")
+            predecessor = (retained and binding["subject"]["kind"] == "prototype"
+                           and admission["subject"].get("kind") == "delivery")
+            if (admission["project_ref"] != binding["project_ref"]
+                    or (admission["subject"] != binding["subject"] and not predecessor)):
+                raise ProjectRuntimeError("The runtime operation does not match the current project admission.")
             return {"recipe": recipe, **limits, "data_mib": admission["data_mib"]}
 
         def approved_dependencies(binding, lock_digest, image):

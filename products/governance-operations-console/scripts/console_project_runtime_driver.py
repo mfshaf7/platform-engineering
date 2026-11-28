@@ -96,8 +96,8 @@ class ProjectSandboxDriver:
     def _receipt(self, operation):
         return self.root / "sandbox-receipts" / f"{operation.split(':', 1)[1]}.json"
 
-    def _sandbox(self, record):
-        policy = self.authorize(record)
+    def _sandbox(self, record, *, retained=False):
+        policy = self.authorize(record, retained=retained)
         if not policy:
             raise SandboxError("The exact reviewed project sandbox is not admitted.")
         return ProjectSandbox(record["binding"]["scope_digest"], record["operation_id"], policy["recipe"]), policy
@@ -389,7 +389,7 @@ class ProjectSandboxDriver:
 
         def target():
             try:
-                sandbox, _ = self._sandbox(record)
+                sandbox, _ = self._sandbox(record, retained=True)
                 actual = self.kube.get("pod", receipt["pod_name"], sandbox.namespace)
                 if self._ready(actual, receipt["pod_uid"]) and self._api_ready(sandbox, receipt):
                     address = ipaddress.ip_address(actual["status"]["podIP"])
@@ -415,7 +415,9 @@ class ProjectSandboxDriver:
                         for item in pod.get("status", {}).get("conditions", [])))
 
     def start(self, record):
-        sandbox, policy = self._sandbox(record)
+        # Stop and Resume operate on the existing qualified instance or build.
+        # A new source capture and build always need the current source subject.
+        sandbox, policy = self._sandbox(record, retained=record["action"] in ("stop", "resume"))
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if record["action"] == "stop":
             prior = self._previous_receipt(record)
@@ -436,7 +438,7 @@ class ProjectSandboxDriver:
                                 failure_detail=str(error) if isinstance(error, SandboxError) else None))
 
     def read(self, record):
-        sandbox, _ = self._sandbox(record)
+        sandbox, _ = self._sandbox(record, retained=True)
         try:
             result = json.loads(self._receipt(record["operation_id"]).read_text(encoding="utf-8"))
         except (OSError, ValueError):

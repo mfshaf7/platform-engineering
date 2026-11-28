@@ -177,6 +177,43 @@ class ProjectLifecycleTests(unittest.TestCase):
         self.assertEqual(self.advance(accepted)["state"], "failed")
         self.assertEqual(self.driver.submissions, [])
 
+    def test_retained_sandbox_admission_follows_only_a_compatible_prototype_handoff(self):
+        decision = "sha256:" + "4" * 64
+        bounds = {"cpu_millis": 100, "memory_mib": 128, "temporary_mib": 128, "deadline_seconds": 60}
+        aggregate = {**bounds, "cpu_millis": 300, "memory_mib": 384, "temporary_mib": 384}
+        policy = {"runtime_state_root": str(self.root), "security": {"decision_digest": decision}, "project_runtime": {
+            "enabled": True, "security_decision_digest": decision,
+            "recipe": {"image": IMAGE, "transfer_image": IMAGE, "build": bounds, "serve": bounds,
+                       "aggregate": aggregate, "storage_mib": 512, "output_mib": 64, "run_port": 3000},
+            "source_limits": {"max_files": 32, "max_bytes": 65536, "max_manifest_bytes": 65536},
+            "input_mib": 64, "cache_mib": 64, "cache_bytes": 65536, "cache_expanded_bytes": 65536,
+        }}
+        directory = self.root / "project-runtime" / "admitted-scopes"
+        directory.mkdir(parents=True)
+        admission_path = directory / f"{scope_key(self.scope)}.json"
+        bound = self.run_binding()
+        admission = {"scope": self.scope, "project_ref": bound["project_ref"], "subject": bound["subject"],
+                     "security_decision_digest": decision, "visibility": "internal", "lane": "local-dev-integration",
+                     "data_mib": 0}
+        admission_path.write_text(json.dumps(admission), encoding="utf-8")
+        provider = ProjectRuntimeProvider.from_policy(policy, self.operations)
+        owner = provider.lifecycle.driver
+        prototype = {**bound, "subject": {"kind": "prototype", "ref": "prototype-request:site"}}
+        record = {"binding": prototype, "operation_id": bound["operation_id"]}
+        sandbox, _ = owner._sandbox(record, retained=True)
+        self.assertEqual(sandbox.scope, bound["scope_digest"])
+        with self.assertRaisesRegex(ProjectRuntimeError, "current project admission"):
+            owner._sandbox(record)
+        with self.assertRaisesRegex(ProjectRuntimeError, "current Platform admission"):
+            provider.submit(prototype)
+        for altered in ({**admission, "project_ref": "project:wrong"},
+                        {**admission, "scope": {**self.scope, "repository_id": 43}},
+                        {**admission, "subject": {"kind": "delivery"}},
+                        {**admission, "subject": {"kind": "prototype", "ref": "prototype-request:other"}}):
+            admission_path.write_text(json.dumps(altered), encoding="utf-8")
+            with self.assertRaises(ProjectRuntimeError):
+                owner._sandbox(record, retained=True)
+
     def test_authenticated_platform_route_retains_run_and_reads_original_state(self):
         binding = self.run_binding()
         self.assertIsNone(ProjectRuntimeProvider.from_policy({}, self.operations))

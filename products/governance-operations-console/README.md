@@ -69,6 +69,14 @@ the new API address. Reconcile uncertain outcomes using the original operation
 before issuing another Run. This recipe is subject to the shared runtime's
 exact-source Security qualification and activation procedure.
 
+During an approved move from Prototype to Delivery, Platform keeps the
+same runtime setup, retained build and operation history when the project
+reference and full runtime scope match. The current Delivery admission lets
+the owner check the original running instance, Stop it, or Resume its
+qualified build. A new Run still requires the current source subject and an
+exact saved revision. A changed setup must qualify its own build before
+Resume.
+
 ### Isolated project runtime evidence
 
 Use the reviewed Platform work branch and the reviewed Broker checkout with

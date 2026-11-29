@@ -42,6 +42,7 @@ import prototype_closure_identity as closure_identity
 import console_model_profiles as model_profiles
 from console_project_runtime_operations import ProjectRuntimeError
 from console_project_runtime_provider import ACTION_PATHS as PROJECT_RUNTIME_PATHS, INPUT_BYTES as PROJECT_RUNTIME_INPUT_BYTES, ProjectRuntimeProvider
+from console_project_runtime_setup import ProjectSetupError
 from repository_provider_identity import ProviderHttpError
 from agent_source_identity import RepositoryReadConnectionError
 
@@ -1101,9 +1102,9 @@ def handler_for(service: ProviderService, caller_id: str, caller_secret: str) ->
                     except artifact_recovery.RecoveryDeferred:
                         raise ProviderError(503, "platform_project_runtime_recovery_busy", "Runtime recovery is in progress. Read the original project operation after recovery.") from None
                     except ValueError as error:
-                        message = str(error) if isinstance(error, ProjectRuntimeError) else "The supplied project scope is not currently admitted."
+                        message = str(error) if isinstance(error, (ProjectRuntimeError, ProjectSetupError)) else "The supplied project scope is not currently admitted."
                         raise ProviderError(409, "platform_project_runtime_blocked", message) from None
-                    self.respond(200 if action in {"read", "read_setup"} else 202, result)
+                    self.respond(202 if action in {"submit", "control"} else 200, result)
                     return
                 if self.command == 'POST' and path in {'/v1/console-operations/model-profiles/prepare','/v1/console-operations/model-profiles/inspect','/v1/console-operations/model-profiles/control'}:
                     if urlparse(self.path).query or not activation_is_current(service.policy,service.source_version):

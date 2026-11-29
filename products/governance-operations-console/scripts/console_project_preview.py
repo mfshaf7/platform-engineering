@@ -8,6 +8,7 @@ import ipaddress
 import threading
 
 from console_artifact_recovery import RecoveryDeferred
+from console_project_runtime_settings import valid_embedding_origin
 
 REQUEST_BYTES = 1024 * 1024
 RESPONSE_BYTES = 16 * 1024 * 1024
@@ -17,7 +18,7 @@ RESPONSE_HEADERS = {"content-type", "content-language", "content-encoding", "eta
 CONTENT_POLICY = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
-    "form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; worker-src 'none'"
+    "form-action 'self'; base-uri 'none'; object-src 'none'; worker-src 'none'"
 )
 
 
@@ -52,14 +53,16 @@ class PreviewRequest(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def _reply(self, status, body=b"", forwarded=()):
+    def _reply(self, status, body=b"", forwarded=(), *, embedding_origin=None):
         self.send_response_only(status)
-        self.send_header("Content-Security-Policy", CONTENT_POLICY)
+        frame_ancestors = embedding_origin or "'none'"
+        self.send_header("Content-Security-Policy", f"{CONTENT_POLICY}; frame-ancestors {frame_ancestors}")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        if embedding_origin is None:
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         for name, value in forwarded:
@@ -119,7 +122,7 @@ class PreviewRequest(BaseHTTPRequestHandler):
                         forwarded.append((name, value))
                 if len(result) > RESPONSE_BYTES or not owner.current(route):
                     return self._reply(503, b"Run no longer available or output exceeds the preview limit")
-                return self._reply(response.status, result, forwarded)
+                return self._reply(response.status, result, forwarded, embedding_origin=route[3])
             finally:
                 upstream.close()
         except (HTTPException, OSError, ValueError):
@@ -137,14 +140,16 @@ class ProjectPreview:
         self._server = None
         self._active = None
 
-    def expose(self, scope_digest, operation, resolve):
+    def expose(self, scope_digest, operation, resolve, *, embedding_origin=None):
+        if embedding_origin is not None and not valid_embedding_origin(embedding_origin):
+            raise ValueError("Preview embedding requires a reviewed exact loopback origin.")
         with self._lock:
             if self._server is None:
                 self._server = PreviewServer(self.port, self)
                 threading.Thread(target=self._server.serve_forever, daemon=True).start()
             host = f"project-{scope_digest[7:55]}.localhost:{self._server.server_port}"
-            if self._active is None or self._active[:2] != (operation, host):
-                self._active = (operation, host, resolve)
+            if self._active is None or self._active[:2] != (operation, host) or self._active[3] != embedding_origin:
+                self._active = (operation, host, resolve, embedding_origin)
             return f"http://{host}/"
 
     def withdraw(self, operation):

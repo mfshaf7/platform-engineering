@@ -194,7 +194,7 @@ class ProjectSandbox:
         spec["containers"][0]["volumeMounts"].append({"name": "previous", "mountPath": "/previous-data", "readOnly": True})
         return document
 
-    def build_pod(self, recipe_id: str, app_root: str):
+    def build_pod(self, recipe_id: str, app_root: str, *, development_variables=None):
         if recipe_id != "static" and recipe_id not in NODE_SCRIPTS:
             raise ValueError("The selected recipe does not have a build workload.")
         app = "." if app_root == "." else source_path(app_root)
@@ -216,10 +216,11 @@ class ProjectSandbox:
         return self._pod("build", image=self.recipe.image, command=command, limits=limits,
                          mounts=[("input", "/project-input", True), ("dependencies", "/approved-cache", True),
                                  ("build", "/project-build", False)], maximum_age=limits.deadline_seconds,
-                         environment={"HOME": "/tmp", "NPM_CONFIG_USERCONFIG": "/dev/null", "GIT_TERMINAL_PROMPT": "0"})
+                         environment={**(development_variables or {}), "HOME": "/tmp",
+                                      "NPM_CONFIG_USERCONFIG": "/dev/null", "GIT_TERMINAL_PROMPT": "0"})
 
     def runtime_pod(self, recipe_id: str, *, artifact_claim: str, data_claim: str | None = None,
-                    api_address: str | None = None, api_port: int | None = None):
+                    api_address: str | None = None, api_port: int | None = None, development_variables=None):
         if not re.fullmatch(r"build-[a-f0-9]{32}", artifact_claim):
             raise ValueError("The running artifact must be an exact owner-qualified build volume.")
         if recipe_id != "static" and recipe_id not in NODE_SCRIPTS:
@@ -228,7 +229,8 @@ class ProjectSandbox:
             raise ValueError("The paired frontend requires its own verified API endpoint.")
         port = self.recipe.run_port
         role = "api" if recipe_id == "node-api" else "frontend"
-        environment = {"HOME": "/tmp", "PORT": str(port), "HOST": "0.0.0.0", "NODE_ENV": "production"}
+        environment = {**(development_variables or {}), "HOME": "/tmp", "PORT": str(port),
+                       "HOST": "0.0.0.0", "NODE_ENV": "production"}
         if api_address is not None:
             address = ipaddress.ip_address(api_address)
             if role != "frontend" or type(api_port) is not int or not 1024 <= api_port <= 65535:

@@ -25,7 +25,7 @@ from console_project_runtime_driver import K3sProjectClient, ProjectSandboxDrive
 from console_project_runtime_operations import ProjectRuntimeError, ProjectRuntimeOperations
 from console_project_runtime_provider import ProjectRuntimeProvider
 from console_project_runtime_sandbox import ProjectSandbox, SandboxRecipe, WorkloadLimits
-from console_project_runtime_setup import ProjectSetupStore, scope_key
+from console_project_runtime_setup import ProjectSetupError, ProjectSetupStore, scope_key
 
 
 IMAGE = "node@sha256:" + "1" * 64
@@ -250,6 +250,16 @@ class ProjectLifecycleTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(setup, {**setup_query, "setup": binding["setup"],
                                         "limits": {"max_files": 32, "max_bytes": 65536}})
+                for suffix, method in (("settings/read", "read_settings"), ("settings/inspect", "inspect_settings"),
+                                       ("settings/save", "save_settings"), ("instance/read", "read_instance")):
+                    with self.subTest(route=suffix), patch.object(service.project_runtime, method, return_value=setup):
+                        self.assertEqual(request(suffix, setup_query), (200, setup))
+                with patch.object(service.project_runtime, "save_settings",
+                                  side_effect=ProjectSetupError("Project setup changed. Reload it before applying your changes.")):
+                    with self.assertRaises(HTTPError) as rejected:
+                        request("settings/save", setup_query)
+                    self.assertEqual(rejected.exception.code, 409)
+                    self.assertIn("Reload it", json.load(rejected.exception)["message"])
                 for refused in ({**setup_query, "project_ref": "project:other"},
                                 {**setup_query, "subject": {"kind": "prototype", "ref": "another"}},
                                 {**setup_query, "scope": {**binding["scope"], "repository_id": 43}}):
@@ -329,6 +339,13 @@ class ProjectPreviewTests(unittest.TestCase):
                 self.assertEqual(headers.get_all("Set-Cookie"), ["project=allowed; Path=/"])
                 self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
                 self.assertNotIn("X-Test-Unsafe", headers)
+                with self.assertRaises(ValueError):
+                    preview.expose("sha256:" + "a" * 64, "run-1", target, embedding_origin="http://localhost:3317/*")
+                preview.expose("sha256:" + "a" * 64, "run-1", target, embedding_origin="http://localhost:3317")
+                _, _, headers = request(host, **{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate"})
+                self.assertIn("frame-ancestors http://localhost:3317", headers["Content-Security-Policy"])
+                self.assertNotIn("X-Frame-Options", headers)
+                self.assertEqual(request(host, Origin="http://localhost:3317")[0], 403)
                 approved = False
                 self.assertEqual(request(host)[0], 503)
                 approved = True

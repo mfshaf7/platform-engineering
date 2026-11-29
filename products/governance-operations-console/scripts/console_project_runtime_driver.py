@@ -211,7 +211,8 @@ class ProjectSandboxDriver:
         self._remove_owned(sandbox, "pod", transfer_name, sandbox.operation)
 
         binding = record["binding"]
-        build = sandbox.build_pod(binding["setup"]["recipe_id"], binding["scope"]["app_root"])
+        build = sandbox.build_pod(binding["setup"]["recipe_id"], binding["scope"]["app_root"],
+                                  development_variables=policy.get("development_variables"))
         build["metadata"]["annotations"].update({"platform.project/manifest": binding["snapshot"]["manifest_digest"],
                                                    "platform.project/setup": binding["setup"]["configuration_revision"]})
         build_name = build["metadata"]["name"]
@@ -346,7 +347,8 @@ class ProjectSandboxDriver:
             artifact = self._build(sandbox, policy, record)
         data_claim, data_operation = self._data(sandbox, policy, record, previous)
         recipe_id = record["binding"]["setup"]["recipe_id"]
-        serving = {"artifact_claim": artifact["output_claim"], "data_claim": data_claim}
+        serving = {"artifact_claim": artifact["output_claim"], "data_claim": data_claim,
+                   "development_variables": policy.get("development_variables")}
         pair = {}
         if recipe_id == PAIRED_NODE_RECIPE:
             # Apply narrowly scoped policies before either process starts. Only
@@ -403,8 +405,10 @@ class ProjectSandboxDriver:
             self.preview.withdraw(record["operation_id"])
             return None
         try:
-            return self.preview.expose(record["binding"]["scope_digest"], record["operation_id"], target)
-        except OSError:
+            _, policy = self._sandbox(record, retained=True)
+            return self.preview.expose(record["binding"]["scope_digest"], record["operation_id"], target,
+                                       embedding_origin=policy.get("embedding_origin"))
+        except (OSError, ValueError, SandboxError):
             return None
 
     @staticmethod

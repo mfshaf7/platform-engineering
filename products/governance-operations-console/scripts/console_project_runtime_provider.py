@@ -12,7 +12,8 @@ from console_project_preview import ProjectPreview
 from console_project_runtime_driver import K3sProjectClient, ProjectSandboxDriver
 from console_project_runtime_operations import ProjectRuntimeError, ProjectRuntimeOperations, identifier
 from console_project_runtime_sandbox import SandboxRecipe, WorkloadLimits
-from console_project_runtime_setup import scope_key
+from console_project_runtime_settings import ProjectRuntimeSettings
+from console_project_runtime_setup import CommittedSource, ProjectSetupError, ProjectSetupStore, RECIPES, inspect_setup, scope_key
 from console_project_runtime_snapshot import bounded_file, directory_fd, matches_digest
 from console_artifact_recovery import RecoveryDeferred
 
@@ -21,13 +22,17 @@ ACTION_PATHS = {
     "/v1/console-operations/project-runtime/run": "submit",
     "/v1/console-operations/project-runtime/read": "read",
     "/v1/console-operations/project-runtime/setup/read": "read_setup",
+    "/v1/console-operations/project-runtime/settings/read": "read_settings",
+    "/v1/console-operations/project-runtime/settings/inspect": "inspect_settings",
+    "/v1/console-operations/project-runtime/settings/save": "save_settings",
+    "/v1/console-operations/project-runtime/instance/read": "read_instance",
     "/v1/console-operations/project-runtime/control": "control",
 }
 INPUT_BYTES = 32768
 
 
 class ProjectRuntimeProvider:
-    def __init__(self, lifecycle, *, admit, source_limits, owner_guard=nullcontext):
+    def __init__(self, lifecycle, *, admit, source_limits, owner_guard=nullcontext, settings=None, setup_source=None):
         self.lifecycle = lifecycle
         self.admit = admit
         if not isinstance(source_limits, dict) or any(
@@ -36,6 +41,8 @@ class ProjectRuntimeProvider:
             raise ProjectRuntimeError("The reviewed project source limits are invalid.")
         self.capture_limits = {key: source_limits[key] for key in ("max_files", "max_bytes")}
         self.owner_guard = owner_guard
+        self.settings = settings
+        self.setup_source = setup_source
         self.workers = set()
         self.worker_lock = threading.Lock()
 
@@ -61,6 +68,8 @@ class ProjectRuntimeProvider:
             limits = {key: configured[key] for key in ("source_limits", "input_mib", "cache_mib", "cache_bytes", "cache_expanded_bytes")}
         except (KeyError, TypeError, ValueError) as error:
             raise ProjectRuntimeError("The reviewed project runtime input limits are invalid.") from error
+        settings = ProjectRuntimeSettings(recipe, configured.get("settings", {}))
+        setups = ProjectSetupStore(store)
         preview_port = configured.get("browser_preview_port")
         if preview_port is not None and (type(preview_port) is not int or not 1024 <= preview_port <= 65535):
             raise ProjectRuntimeError("The reviewed browser preview port is invalid.")
@@ -85,7 +94,18 @@ class ProjectRuntimeProvider:
                     or subject["kind"] not in ("prototype", "delivery") or not identifier(subject["ref"])
                     or type(record.get("data_mib")) is not int or not 0 <= record["data_mib"] <= recipe.storage_mib):
                 raise ProjectRuntimeError("Project admission does not match this exact local Dev Integration scope.")
+            if "max_data_mib" in record:
+                data_budget = (recipe.storage_mib - limits["input_mib"] - limits["cache_mib"] - 2 * recipe.output_mib) // 2
+                if type(record["max_data_mib"]) is not int or not record["data_mib"] <= record["max_data_mib"] <= data_budget:
+                    raise ProjectRuntimeError("The reviewed data budget cannot preserve both the old and new project data.")
             return record
+
+        def setup_source(admission):
+            commit = admission.get("setup_commit")
+            checkout = admission.get("setup_checkout")
+            if not isinstance(checkout, str) or not Path(checkout).is_absolute():
+                raise ProjectRuntimeError("Exact Git source has not been admitted for project setup.")
+            return CommittedSource(Path(checkout), commit)
 
         def authorize(record, *, retained):
             binding = record["binding"]
@@ -95,7 +115,12 @@ class ProjectRuntimeProvider:
             if (admission["project_ref"] != binding["project_ref"]
                     or (admission["subject"] != binding["subject"] and not predecessor)):
                 raise ProjectRuntimeError("The runtime operation does not match the current project admission.")
-            return {"recipe": recipe, **limits, "data_mib": admission["data_mib"]}
+            setup = setups.read_revision(binding["scope"], binding["setup"]["configuration_revision"])
+            if (setup is None and not retained) or (setup is not None and setup["setup"] != binding["setup"]):
+                raise ProjectRuntimeError("The runtime operation does not match its retained setup revision.")
+            workload = settings.workload(admission, setup.get("settings") if setup else None,
+                                         enforce_policy=not retained or record.get("action") == "resume")
+            return {**limits, **workload}
 
         def approved_dependencies(binding, lock_digest, image):
             identity = digest({"recipe": binding["setup"]["recipe_id"], "image": image, "lock_digest": lock_digest})
@@ -117,7 +142,8 @@ class ProjectRuntimeProvider:
                                       preview=preview)
         return cls(ProjectRuntimeOperations(store, driver=driver,
                    browser_address=driver.browser_address if preview is not None else None), admit=admitted,
-                   source_limits=limits["source_limits"], owner_guard=owner_guard)
+                   source_limits=limits["source_limits"], owner_guard=owner_guard, settings=settings,
+                   setup_source=setup_source)
 
     def _start_retained(self, scope, result):
         if result["state"] == "preparing":
@@ -156,18 +182,89 @@ class ProjectRuntimeProvider:
         return self._start_retained(binding["scope"], self.lifecycle.accept_run(binding))
 
     def read_setup(self, value):
-        if (not isinstance(value, dict) or value.keys() != {"scope", "project_ref", "subject"}
-                or not isinstance(value["project_ref"], str) or not isinstance(value["subject"], dict)):
-            raise ProjectRuntimeError("Read the setup for one exact admitted project subject.")
-        scope = value["scope"]
-        admission = self.admit(scope)
-        if admission["project_ref"] != value["project_ref"] or admission["subject"] != value["subject"]:
-            raise ProjectRuntimeError("The broker project does not match the current Platform admission.")
-        record = self.lifecycle.setups.read(scope)
+        admission = self._selected(value)
+        record = self.lifecycle.setups.read(value["scope"])
         if record is None:
             raise ProjectRuntimeError("No reviewed runtime setup is recorded for this project.")
         return {"project_ref": admission["project_ref"], "subject": admission["subject"],
                 "scope": record["scope"], "setup": record["setup"], "limits": self.capture_limits}
+
+    def _selected(self, value, *fields):
+        if not isinstance(value, dict) or value.keys() != {"scope", "project_ref", "subject", *fields}:
+            raise ProjectRuntimeError("Select one exact admitted project subject.")
+        admission = self.admit(value["scope"])
+        if admission["project_ref"] != value["project_ref"] or admission["subject"] != value["subject"]:
+            raise ProjectRuntimeError("The broker project does not match the current Platform admission.")
+        return admission
+
+    def _settings_result(self, admission, record):
+        return {"scope": admission["scope"], "project_ref": admission["project_ref"], "subject": admission["subject"],
+                "setup": record["setup"] if record else None,
+                "source_commit": admission.get("setup_commit"),
+                "configured_source_commit": record["inspection"]["base_commit"] if record else None,
+                "save_command_id": record.get("save_command_id") if record else None,
+                "configured": record is not None,
+                **self.settings.readback(admission, record)}
+
+    def read_settings(self, value):
+        historical = isinstance(value, dict) and "configuration_revision" in value
+        if historical:
+            admission = self._selected(value, "configuration_revision")
+            record = self.lifecycle.setups.read_revision(admission["scope"], value["configuration_revision"])
+        else:
+            admission = self._selected(value)
+            record = self.lifecycle.setups.read(admission["scope"])
+        return self._settings_result(admission, record)
+
+    def inspect_settings(self, value):
+        admission = self._selected(value, "source_commit")
+        source = self._settings_source(admission, value["source_commit"])
+        compatible = []
+        for recipe in sorted(RECIPES):
+            try:
+                inspect_setup(source, admission["scope"], recipe)
+            except ProjectSetupError:
+                if recipe == "no-runtime":
+                    raise
+            else:
+                compatible.append(recipe)
+        recommended = next((recipe for recipe in ("node-frontend-api", "node-frontend", "node-api", "static",
+                                                  "no-runtime") if recipe in compatible), None)
+        return {**self._settings_result(admission, self.lifecycle.setups.read(admission["scope"])),
+                "compatible_recipes": compatible, "recommended_recipe": recommended}
+
+    def _settings_source(self, admission, expected):
+        if expected is None or expected != admission.get("setup_commit"):
+            raise ProjectRuntimeError("Admitted Git source changed. Inspect the current revision before saving.")
+        return self.setup_source(admission)
+
+    def save_settings(self, value):
+        admission = self._selected(value, "source_commit", "expected_revision", "recipe_id", "changes", "command_id")
+        if not identifier(value["command_id"]):
+            raise ProjectRuntimeError("A tracked command ID is required to save project settings.")
+        scope = admission["scope"]
+        source = self._settings_source(admission, value["source_commit"])
+
+        def checked_changes(current):
+            latest = self.admit(scope)
+            if latest != admission:
+                raise ProjectRuntimeError("Project admission changed. Inspect the current settings before saving.")
+            return self.settings.update(admission, current, value["changes"])
+
+        record = self.lifecycle.setups.save(scope, requested_app_root=scope["app_root"], recipe_id=value["recipe_id"],
+                                            expected_revision=value["expected_revision"], source=source,
+                                            apply_settings=checked_changes, command_id=value["command_id"])
+        return {**self._settings_result(admission, record),
+                "changed": record["setup"]["configuration_revision"] != value["expected_revision"]}
+
+    def read_instance(self, value):
+        admission = self._selected(value)
+        state = self.lifecycle.inspect(admission["scope"])
+        if state is not None:
+            current = state["operation"]
+            state["operation"] = self.read({"scope": admission["scope"], "command_id": current["command_id"],
+                                            "operation_id": current["operation_id"]})
+        return {"project_ref": admission["project_ref"], "subject": admission["subject"], "instance": state}
 
     def read(self, value):
         if not isinstance(value, dict) or value.keys() != {"scope", "command_id", "operation_id"}:

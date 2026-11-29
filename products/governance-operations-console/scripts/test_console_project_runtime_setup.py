@@ -7,9 +7,13 @@ import subprocess
 import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from platform_operation_provider import OperationStore
-from console_project_runtime_setup import CommittedSource, ProjectSetupError, ProjectSetupStore
+from agent_source_identity import write_json_atomic
+from console_project_runtime_provider import ProjectRuntimeProvider
+from console_project_runtime_sandbox import ProjectSandbox
+from console_project_runtime_setup import CommittedSource, ProjectSetupError, ProjectSetupStore, scope_key
 
 
 class ProjectRuntimeSetupTests(unittest.TestCase):
@@ -73,6 +77,93 @@ class ProjectRuntimeSetupTests(unittest.TestCase):
         with self.assertRaisesRegex(ProjectSetupError, "needs review"):
             self.store.read({**self.scope, "repository_id": 5678})
         self.assertEqual(self.store.read(self.scope), approved)
+
+    def test_settings_refuse_stale_or_unsafe_updates_without_losing_prior_settings(self):
+        initial = self.save()
+        ref = initial["setup"]["configuration_revision"]
+        decision = "sha256:" + "4" * 64
+        image = "example.invalid/node@sha256:" + "5" * 64
+        size = {"cpu_millis": 100, "memory_mib": 128, "temporary_mib": 128, "deadline_seconds": 60}
+        root = self.root / "project-runtime"
+        selection = {"scope": self.scope, "project_ref": "project:test",
+                     "subject": {"kind": "delivery", "ref": "delivery:11"}}
+        admission = {**selection, "security_decision_digest": decision, "visibility": "internal",
+                     "lane": "local-dev-integration", "setup_commit": self.commit, "setup_checkout": str(self.repo),
+                     "data_mib": 16, "max_data_mib": 64}
+        write_json_atomic(root / "admitted-scopes" / f"{scope_key(self.scope)}.json", admission)
+        policy = {"runtime_state_root": str(self.root), "security": {"decision_digest": decision},
+                  "project_runtime": {"enabled": True, "security_decision_digest": decision,
+                                      "recipe": {"image": image, "transfer_image": image, "build": size, "serve": size,
+                                                 "aggregate": {key: 3*value for key, value in size.items()},
+                                                 "storage_mib": 512, "output_mib": 64, "run_port": 3000},
+                                      "source_limits": {"max_files": 20, "max_bytes": 40000},
+                                      "input_mib": 64, "cache_mib": 64, "cache_bytes": 65536,
+                                      "cache_expanded_bytes": 65536,
+                                      "settings": {"variable_names": ["APP_MODE"], "run_ports": [3000, 3200],
+                                                   "embedding_origins": ["http://localhost:3317"]}}}
+        provider = ProjectRuntimeProvider.from_policy(policy, self.operations)
+        source = {**selection, "source_commit": self.commit}
+        draft = {**source, "expected_revision": ref, "recipe_id": "node-frontend", "command_id": "project-settings:write-1",
+                 "changes": {"development_variables": {"APP_MODE": "reviewed-app-value"}, "run_port": 3200,
+                             "data_mib": 32, "embedding_origin": "http://localhost:3317",
+                             "resources": {"build": {"cpu_millis": 90, "memory_mib": 110, "temporary_mib": 120},
+                                           "serve": {"cpu_millis": 80, "memory_mib": 100, "temporary_mib": 110}}}}
+        self.assertIn("node-frontend", provider.inspect_settings(source)["compatible_recipes"])
+        self.assertEqual(provider.read_setup(selection)["setup"], initial["setup"])
+        self.assertIsNone(provider.read_instance(selection)["instance"])
+        for changes in ({"data_mib": 0}, {"app_root": "."}, {"run_port": 80},
+                        {"embedding_origin": "https://elsewhere.invalid:3317"},
+                        {"development_variables": {"PATH": "/host/bin"}},
+                        {"development_variables": {"APP_MODE": "$(PORT)"}},
+                        {"resources": {"build": {"cpu_millis": 9999}, "serve": {}}}):
+            with self.assertRaises(ValueError):
+                provider.save_settings({**draft, "changes": changes})
+        with self.assertRaises(ValueError):
+            provider.save_settings({**draft, "subject": {"kind": "delivery", "ref": "delivery:other"}})
+        with self.assertRaises(ValueError):
+            provider.save_settings({**draft, "source_commit": "7"*40})
+        with patch("console_project_runtime_setup.write_json_atomic", wraps=write_json_atomic) as write:
+            def interrupted(path, record):
+                if path.name == f"{scope_key(self.scope)}.json":
+                    raise OSError("simulated interruption before publishing current")
+                return write_json_atomic(path, record)
+            write.side_effect = interrupted
+            with self.assertRaises(OSError):
+                provider.save_settings(draft)
+        self.assertEqual(self.store.read(self.scope), initial)
+        saved = provider.save_settings(draft)
+        self.assertNotIn("reviewed-app-value", json.dumps(saved))
+        config = saved["setup"]["configuration_revision"]
+        self.assertNotEqual(config, ref)
+        self.assertTrue(saved.pop("changed"))
+        self.assertEqual(provider.read_settings(selection), saved)
+        self.assertIsNone(provider.read_settings({**selection, "configuration_revision": ref})["save_command_id"])
+        self.assertEqual(provider.read_settings({**selection, "configuration_revision": config})["save_command_id"],
+                         draft["command_id"])
+        self.assertEqual(self.store.read_revision(self.scope, ref), initial)
+        with self.assertRaisesRegex(ValueError, "Reload it"):
+            provider.save_settings(draft)
+        binding = {"scope": self.scope, "scope_digest": f"sha256:{scope_key(self.scope)}",
+                   "project_ref": selection["project_ref"], "subject": selection["subject"], "setup": saved["setup"]}
+        driver = provider.lifecycle.driver
+        sandbox, settings = driver._sandbox({"binding": binding, "operation_id": "project-operation:" + "6" * 64})
+        pod = sandbox.runtime_pod("node-frontend", artifact_claim=sandbox.volume_name("build"),
+                                  development_variables=settings["development_variables"])
+        self.assertFalse(pod["spec"]["enableServiceLinks"])
+        self.assertFalse(pod["spec"]["automountServiceAccountToken"])
+        container = pod["spec"]["containers"][0]
+        self.assertEqual({entry["name"]: entry["value"] for entry in container["env"]}["APP_MODE"], "reviewed-app-value")
+        self.assertEqual(container["ports"][0]["containerPort"], 3200)
+        self.assertEqual(container["resources"]["limits"]["cpu"], "80m")
+        self.assertEqual(settings["data_mib"], 32)
+        self.assertEqual(settings["embedding_origin"], "http://localhost:3317")
+        _, prior = driver._sandbox({"binding": {**binding, "setup": initial["setup"]},
+                                    "operation_id": "project-operation:" + "7" * 64}, retained=True)
+        self.assertEqual(prior["data_mib"], 16)
+        self.assertEqual(prior["recipe"].run_port, 3000)
+        self.assertEqual(prior["development_variables"], {})
+        self.assertIsNone(prior["embedding_origin"])
+        self.assertIsNone(provider.read_instance(selection)["instance"])
 
     def test_paired_node_setup_requires_frontend_and_api_start_scripts(self):
         with self.assertRaisesRegex(ProjectSetupError, "needs a start:frontend"):

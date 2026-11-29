@@ -169,7 +169,7 @@ class ProjectSetupStore:
         self.operations = operations
         self.directory = operations.root / "project-setups"
 
-    def _read(self, key: str) -> dict | None:
+    def _read(self, key: str, revision: int | None = None) -> dict | None:
         try:
             directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except FileNotFoundError:
@@ -179,7 +179,8 @@ class ProjectSetupStore:
         try:
             if stat.S_IMODE(os.fstat(directory).st_mode) & 0o077:
                 raise ProjectSetupError("The private project setup directory has unsafe permissions.")
-            descriptor = os.open(f"{key}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            name = f"{key}.json" if revision is None else f"{key}.{revision}.json"
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(descriptor, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > MAX_SETUP_BYTES:
@@ -188,15 +189,19 @@ class ProjectSetupStore:
                 if len(content) > MAX_SETUP_BYTES:
                     raise ProjectSetupError("The retained project setup exceeds its read limit.")
                 record = json.loads(content, object_pairs_hook=strict_object, parse_constant=invalid_constant)
-            if (not isinstance(record, dict) or type(record.get("schema_version")) is not int or record["schema_version"] != 1
+            if (not isinstance(record, dict) or type(record.get("schema_version")) is not int
+                    or record["schema_version"] not in (1, 2)
                     or scope_key(record.get("scope")) != key or type(record.get("revision")) is not int
-                    or record["revision"] < 1 or not isinstance(record.get("setup"), dict)
+                    or not 1 <= record["revision"] < 2**53 or revision is not None and record["revision"] != revision
+                    or not isinstance(record.get("setup"), dict)
                     or record["setup"].get("configuration_revision") != f"project-setup:{key}:{record['revision']}"
                     or record["setup"].get("recipe_id") not in RECIPES
                     or not isinstance(record.get("inspection"), dict)
                     or record["inspection"].get("recipe_id") != record["setup"]["recipe_id"]
                     or not COMMIT.fullmatch(str(record["inspection"].get("base_commit", "")))):
                 raise ProjectSetupError("The retained project setup is invalid.")
+            if record["schema_version"] == 2 and not isinstance(record.get("settings"), dict):
+                raise ProjectSetupError("The retained project settings are invalid.")
             return record
         except FileNotFoundError:
             return None
@@ -213,8 +218,25 @@ class ProjectSetupStore:
             raise ProjectSetupError("The retained setup needs review after the admitted source scope changed.")
         return record
 
+    def read_revision(self, scope: dict, reference: str) -> dict | None:
+        key = scope_key(scope)
+        prefix = f"project-setup:{key}:"
+        if not isinstance(reference, str) or not reference.startswith(prefix):
+            raise ProjectSetupError("The runtime operation names a different project setup.")
+        suffix = reference[len(prefix):]
+        if not re.fullmatch(r"[1-9][0-9]{0,15}", suffix):
+            raise ProjectSetupError("The runtime operation has an invalid setup revision.")
+        current = self._read(key)
+        if current is None or int(suffix) > current["revision"]:
+            return None
+        record = current if current["revision"] == int(suffix) else self._read(key, int(suffix))
+        if record is not None and record["scope"] != scope:
+            raise ProjectSetupError("The retained setup differs from this runtime operation's source scope.")
+        return record
+
     def save(self, scope: dict, *, requested_app_root: str, recipe_id: str,
-             expected_revision: str | None, source: CommittedSource) -> dict:
+             expected_revision: str | None, source: CommittedSource, apply_settings=None,
+             command_id: str | None = None) -> dict:
         key = scope_key(scope)
         if requested_app_root != scope["app_root"]:
             raise ProjectSetupError("The selected app folder differs from the current source authorization.")
@@ -223,15 +245,32 @@ class ProjectSetupStore:
             if (current["setup"]["configuration_revision"] if current else None) != expected_revision:
                 raise ProjectSetupError("Project setup changed. Reload it before applying your changes.")
             inspection = inspect_setup(source, scope, recipe_id)
-            if current and current["scope"] == scope and current["inspection"] == inspection:
+            settings = current.get("settings") if current else None
+            if apply_settings is not None:
+                settings = apply_settings(current)
+            if (current and current["scope"] == scope and current["inspection"] == inspection
+                    and current.get("settings") == settings):
                 return current
             revision = current["revision"] + 1 if current else 1
+            if revision >= 2**53:
+                raise ProjectSetupError("Project setup has reached its supported revision limit.")
             record = {
-                "schema_version": 1,
+                "schema_version": 1 if settings is None else 2,
                 "scope": scope,
                 "setup": {"recipe_id": recipe_id, "configuration_revision": f"project-setup:{key}:{revision}"},
                 "revision": revision,
                 "inspection": inspection,
             }
+            if settings is not None:
+                record["settings"] = settings
+            if command_id is not None:
+                record["save_command_id"] = command_id
+            if current:
+                # Preserve the exact prior configuration before publishing the new one.
+                archived = self._read(key, current["revision"])
+                if archived is None:
+                    write_json_atomic(self.directory / f"{key}.{current['revision']}.json", current)
+                elif archived != current:
+                    raise ProjectSetupError("The prior project configuration does not match its retained revision.")
             write_json_atomic(self.directory / f"{key}.json", record)
             return record

@@ -87,6 +87,19 @@ def serve_owner():
     policy = input['policy']
     store = platform.OperationStore(Path(input['store']))
     provider = ProjectRuntimeProvider.from_policy(policy,store)
+    if input.get('interrupt_reset_before_delete'):
+        kube = provider.lifecycle.driver.kube
+        remove = kube.remove_data_claim
+        interrupt = True
+
+        def interrupt_once(namespace, claim, uid):
+            nonlocal interrupt
+            if interrupt:
+                interrupt = False
+                raise OSError('Rehearsal interrupted immediately before deleting the confirmed data volume')
+            return remove(namespace, claim, uid)
+
+        kube.remove_data_claim = interrupt_once
     fixture=SimpleNamespace(policy=policy,source_version='disposable',project_runtime=provider)
     with patch.object(platform,'activation_is_current',return_value=True), \
             patch.object(platform.artifact_recovery,'blocked',return_value=None), \
@@ -305,7 +318,8 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                     server.shutdown()
                     thread.join(timeout=5)
                     with restarted_owner({'policy':policy,'store':str(store.root),'secret':secret,
-                                          'port_file':str(root/'fresh-owner-port.json')},root) as address:
+                                          'port_file':str(root/'fresh-owner-port.json'),
+                                          'interrupt_reset_before_delete':True},root) as address:
                         provider_url = address
                         status, interrupted = post('read', read)
                         assert status == 200 and interrupted['state'] == 'unknown'
@@ -362,18 +376,16 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                         assert post('control', {**reset, 'confirmed_data_revision': digest('stale data')})[0] == 409
                         assert kube.get('persistentvolumeclaim', claim, namespace)['metadata']['uid'] == claim_before['metadata']['uid']
                         reset_read = {key: reset[key] for key in ('scope', 'command_id', 'operation_id')}
-                        driver = provider.lifecycle.driver
-                        with patch.object(driver.kube, 'remove_data_claim', side_effect=OSError('before delete')):
-                            status, accepted_reset = post('control', reset)
-                            assert status == 202
-                            deadline = time.monotonic() + 120
-                            while time.monotonic() < deadline:
-                                status, interrupted = post('read', reset_read)
-                                if status == 200 and interrupted.get('state') == 'unknown':
-                                    break
-                                time.sleep(1)
-                            assert status == 200 and interrupted['state'] == 'unknown'
-                            assert kube.get('persistentvolumeclaim', claim, namespace) is not None
+                        status, accepted_reset = post('control', reset)
+                        assert status == 202
+                        deadline = time.monotonic() + 30
+                        while time.monotonic() < deadline:
+                            status, interrupted = post('read', reset_read)
+                            if status == 200 and interrupted.get('state') == 'unknown':
+                                break
+                            time.sleep(1)
+                        assert status == 200 and interrupted['state'] == 'unknown', (status, interrupted)
+                        assert kube.get('persistentvolumeclaim', claim, namespace) is not None
                         status, replay = post('control', reset)
                         assert status == 202 and replay['operation_id'] == accepted_reset['operation_id']
                         deadline = time.monotonic() + 120

@@ -297,7 +297,7 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                             'action': 'stop', 'expected_revision': checkpoint['revision']}
                     # Commit normal owner acceptance, then end this rehearsal process's
                     # dispatch opportunity before starting a fresh owner against its store.
-                    with patch.object(provider, '_start_retained', side_effect=lambda _, result: result):
+                    with patch.object(provider, '_start_retained', side_effect=lambda _, result, **_options: result):
                         status, accepted = post('control', stop)
                     assert status == 202 and accepted['state'] == 'preparing'
                     assert accepted['revision'] == checkpoint['revision'] + 1
@@ -361,9 +361,21 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                                  'confirmed_data_revision': instance['instance']['reset_data_revision']}
                         assert post('control', {**reset, 'confirmed_data_revision': digest('stale data')})[0] == 409
                         assert kube.get('persistentvolumeclaim', claim, namespace)['metadata']['uid'] == claim_before['metadata']['uid']
-                        status, accepted_reset = post('control', reset)
-                        assert status == 202
                         reset_read = {key: reset[key] for key in ('scope', 'command_id', 'operation_id')}
+                        driver = provider.lifecycle.driver
+                        with patch.object(driver.kube, 'remove_data_claim', side_effect=OSError('before delete')):
+                            status, accepted_reset = post('control', reset)
+                            assert status == 202
+                            deadline = time.monotonic() + 120
+                            while time.monotonic() < deadline:
+                                status, interrupted = post('read', reset_read)
+                                if status == 200 and interrupted.get('state') == 'unknown':
+                                    break
+                                time.sleep(1)
+                            assert status == 200 and interrupted['state'] == 'unknown'
+                            assert kube.get('persistentvolumeclaim', claim, namespace) is not None
+                        status, replay = post('control', reset)
+                        assert status == 202 and replay['operation_id'] == accepted_reset['operation_id']
                         deadline = time.monotonic() + 120
                         while time.monotonic() < deadline:
                             status, cleared = post('read', reset_read)
@@ -409,6 +421,7 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                         'interruptedStopReadAsUnknown': True, 'failedUpdateRetainedData': True,
                         'selectedLogsAndInstancePage': True, 'confirmedResetClearedOnlySelectedData': True,
                         'staleResetRefused': True, 'sameResetOperationReplayed': True,
+                        'interruptedResetResumedAgainstOriginalClaim': True,
                         'resumeAfterResetUsedOriginalBuild': True, 'idleStopFollowedActivityAndPreservedData': True}
                 elif failed_update:
                     invalid=command('run',1,'fails')

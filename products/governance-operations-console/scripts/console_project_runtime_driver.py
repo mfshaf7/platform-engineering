@@ -314,7 +314,8 @@ class ProjectSandboxDriver:
             return self._observation(record, "unknown")
         claim = self._confirmed_data_claim(sandbox, target["claim"], target["operation_id"])
         if claim is not None and dispatch:
-            if claim.get("metadata", {}).get("uid") != target["uid"] or any(
+            metadata = claim.get("metadata", {})
+            if metadata.get("uid") != target["uid"] or metadata.get("deletionTimestamp") or any(
                     volume.get("persistentVolumeClaim", {}).get("claimName") == target["claim"]
                     for pod in self.kube.list("pods", sandbox.namespace) for volume in pod.get("spec", {}).get("volumes", [])):
                 return self._observation(record, "unknown")

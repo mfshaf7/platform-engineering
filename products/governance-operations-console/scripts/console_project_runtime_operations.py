@@ -435,6 +435,9 @@ class ProjectRuntimeOperations:
             try:
                 observation = self.driver.read(row) if dispatched else self.driver.start(row)
                 verified = self._verify_observation(row, observation)
+                if dispatched and row["action"] == "reset" and verified["state"] == "unknown":
+                    # An explicit replay can resume a lost dispatch only against the retained target.
+                    verified = self._verify_observation(row, self.driver.start(row))
             except Exception:
                 verified = {"state": "unknown"}
             self._finish(state, key, project, row, verified)

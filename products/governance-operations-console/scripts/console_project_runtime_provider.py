@@ -178,10 +178,10 @@ class ProjectRuntimeProvider:
             except (OSError, ValueError, RecoveryDeferred):
                 continue
 
-    def _start_retained(self, scope, result):
-        if result["state"] == "preparing":
-            # `advance` owns the once-only claim under the existing Platform lock.
-            # The HTTP response reports the durable acknowledgement immediately.
+    def _start_retained(self, scope, result, *, resume_reset=False):
+        if result["state"] == "preparing" or (resume_reset and result["state"] == "unknown"):
+            # The Platform lock owns the first dispatch and confirmation-bound
+            # Reset recovery. HTTP returns the retained acknowledgement immediately.
             command, operation = result["command_id"], result["operation_id"]
             with self.worker_lock:
                 if operation not in self.workers:
@@ -333,4 +333,5 @@ class ProjectRuntimeProvider:
         if not isinstance(command, dict) or not isinstance(command.get("scope"), dict):
             raise ProjectRuntimeError("Select the exact admitted project before changing its instance.")
         self.admit(command["scope"])
-        return self._start_retained(command["scope"], self.lifecycle.accept_control(command))
+        return self._start_retained(command["scope"], self.lifecycle.accept_control(command),
+                                    resume_reset=command.get("action") == "reset")

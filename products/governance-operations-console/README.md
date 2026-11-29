@@ -93,6 +93,9 @@ Reset requires that revision and the current instance revision. It clears
 only the confirmed volume. The next Resume creates an empty volume for
 the same reviewed build. The original command result and earlier receipts
 remain available. Read the original operation after an interrupted reply.
+If its outcome is uncertain, explicitly continue the same confirmed Reset.
+The owner checks whether the volume is already gone and whether the original
+UID is still present before it can resume the effect.
 
 To use idle Stop in the admitted local composition, record a positive
 `project_runtime.idle_stop_seconds` alongside the reviewed browser preview

@@ -136,3 +136,47 @@ Current clean Security source is always revalidated. Acceptance provenance
 uses the last commit touching the relevant decision/review files, so unrelated
 generated index updates do not invalidate otherwise identical acceptance.
 Changed or revoked decisions do invalidate it.
+
+## Private project settings and current instance
+
+The authenticated Broker can use the existing Platform provider's
+`project-runtime/settings/read`, `settings/inspect`, `settings/save`, and
+`instance/read` routes. All four take the exact same admitted selection as
+setup readback. Instance readback uses the original operation and its owner
+observation. An admitted project without a run returns an empty instance.
+
+To inspect or save configuration, Platform needs an exact Git commit and
+checkout in the protected project admission (`setup_commit` and
+`setup_checkout`). Keep that checkout under the authenticated repository
+owner's source custody. Never accept the checkout path or Git credentials
+from a Console form. Inspect supplies compatible recipes from committed
+files without executing project code. The saved revision binds the admitted
+app folder and declared dependencies.
+
+Save sends the inspected `source_commit`, `expected_revision` (null for
+first setup), selected `recipe_id`, tracked `command_id`, and a `changes`
+object. Settings read returns the current revision, accepted options, and
+configured variable names. It also accepts an exact historical
+`configuration_revision` for readback. An empty update leaves the existing
+configuration in place if source and recipe did not change. After a
+timed-out save read the committed revision and match its `save_command_id`
+before submitting another update. The original instance and its data are
+outside the save operation.
+
+The protected `project_runtime.settings` policy may allow explicit variable
+names, run ports, and exact loopback embedding origins. Development variable
+values are private literal project values. They are applied to the isolated
+build and runtime pods. A null value removes an existing variable. Platform
+does not copy the host environment, provider credentials, or service
+account identity into the project. The recorded recipe enforces the
+resource ceilings, and each project can set smaller build and serving
+limits. Data growth requires a reviewed `max_data_mib` in the admission.
+Platform refuses a reduction of configured retained data.
+
+Saving a new configuration does not rebuild or stop a running instance.
+Start a new Run to use changed configuration. Resume retains the compatible
+previous build and requires its recorded configuration revision. Node
+builds still need the exact offline cache for their recipe, pinned image,
+and package lock. A project with retained data must be stopped before a
+replacement can copy that data. Review and qualify all changed owner
+boundaries before enabling this workflow in the live composition.

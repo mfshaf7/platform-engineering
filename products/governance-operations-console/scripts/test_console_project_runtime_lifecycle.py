@@ -329,6 +329,13 @@ class ProjectPreviewTests(unittest.TestCase):
                 self.assertEqual(headers.get_all("Set-Cookie"), ["project=allowed; Path=/"])
                 self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
                 self.assertNotIn("X-Test-Unsafe", headers)
+                with self.assertRaises(ValueError):
+                    preview.expose("sha256:" + "a" * 64, "run-1", target, embedding_origin="http://localhost:3317/*")
+                preview.expose("sha256:" + "a" * 64, "run-1", target, embedding_origin="http://localhost:3317")
+                _, _, headers = request(host, **{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate"})
+                self.assertIn("frame-ancestors http://localhost:3317", headers["Content-Security-Policy"])
+                self.assertNotIn("X-Frame-Options", headers)
+                self.assertEqual(request(host, Origin="http://localhost:3317")[0], 403)
                 approved = False
                 self.assertEqual(request(host)[0], 503)
                 approved = True

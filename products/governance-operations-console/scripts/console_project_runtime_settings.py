@@ -70,12 +70,14 @@ class ProjectRuntimeSettings:
         values = {**original, **changes}
         if "development_variables" in changes:
             updates = changes["development_variables"]
-            if not isinstance(updates, dict) or len(updates) > len(self.variable_names):
+            original_variables = original["development_variables"]
+            if not isinstance(updates, dict) or len(updates) > 32:
                 raise ProjectSetupError("Use only admitted development variable names.")
-            if not all(name in self.variable_names for name in updates):
+            if not all(name in self.variable_names or value is None and name in original_variables
+                       for name, value in updates.items()):
                 raise ProjectSetupError("A development variable is outside this project's reviewed allowlist.")
             values["development_variables"] = {name: value for name, value in
-                                               {**original["development_variables"], **updates}.items() if value is not None}
+                                               {**original_variables, **updates}.items() if value is not None}
         self.validate(admission, values)
         if current is not None and values["data_mib"] < original["data_mib"]:
             raise ProjectSetupError("Saving settings cannot shrink or remove retained project data.")

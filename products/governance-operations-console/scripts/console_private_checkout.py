@@ -127,7 +127,7 @@ def _checkout_locked(value, *, workspace_root: Path, private_root: Path, snapsho
         base = source.identity.load_contract(args.contract)
         selected = source.InspectionClient(base.api_base_url, budget_seconds=160)
     deadline = time.monotonic() + 150
-    with source.repository_read_token(snapshot, args, client=selected) as (provider, token):
+    with source.repository_read_token(binding, args, client=selected) as (provider, token):
         main, tree, visibility = source._current(provider, token.token, binding)
         # Existing provider service PrivateTmp makes this volatile across PC
         # restart. It must never be retained beside installation backup records.

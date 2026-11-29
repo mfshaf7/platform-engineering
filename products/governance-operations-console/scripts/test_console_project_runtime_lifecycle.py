@@ -40,6 +40,10 @@ class Driver:
         self.submissions = []
         self.owner_reply = None
         self.fail_next = False
+        self.data_target = None
+
+    def reset_target(self, qualified):
+        return None if qualified.get("data_reset") is True else self.data_target
 
     def start(self, record):
         self.submissions.append(deepcopy(record))
@@ -145,13 +149,89 @@ class ProjectLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lifecycle.inspect(self.scope)["last_qualified"]["artifact_digest"], ARTIFACT)
         with self.assertRaisesRegex(ProjectRuntimeError, "latest state"):
             self.lifecycle.accept_control(self.control("resume", started["revision"]))
-        with self.assertRaisesRegex(ProjectRuntimeError, "Stop or Resume"):
+        with self.assertRaisesRegex(ProjectRuntimeError, "confirm the exact data revision"):
             self.lifecycle.accept_control(self.control("reset", stopped["revision"]))
         resumed = self.lifecycle.accept_control(self.control("resume", stopped["revision"]))
         self.assertEqual(self.qualify(resumed, "sha256:" + "7" * 64)["state"], "unknown")
         self.assertEqual(self.qualify(resumed)["state"], "ready")
         self.assertEqual(data.read_bytes(), b"existing data")
         self.assertEqual([row["action"] for row in self.driver.submissions], ["run", "stop", "resume"])
+
+    def test_confirmed_reset_retains_intent_and_reconciles_without_repeating_effect(self):
+        run = self.lifecycle.accept_run(self.run_binding())
+        self.qualify(run)
+        stop = self.lifecycle.accept_control(self.control("stop", run["revision"]))
+        self.reply(stop, "stopped", compute_released=True)
+        self.advance(stop)
+        self.driver.data_target = {"claim": "data-42", "operation_id": run["operation_id"], "uid": "claim-uid"}
+        self.assertNotIn("reset_data_revision", self.lifecycle.inspect(self.scope))
+        reset_data = self.lifecycle.inspect(self.scope, include_reset_confirmation=True)["reset_data_revision"]
+        stale = {**self.control("reset", stop["revision"]), "confirmed_data_revision": "sha256:" + "d" * 64}
+        with self.assertRaisesRegex(ProjectRuntimeError, "current stopped instance data"):
+            self.lifecycle.accept_control(stale)
+        command = {**stale, "confirmed_data_revision": reset_data}
+        reset = self.lifecycle.accept_control(command)
+        self.driver.fail_next = True
+        self.assertEqual(self.advance(reset)["state"], "unknown")
+        self.reply(reset, "stopped", compute_released=True, data_reset=True, owner_receipt_ref="owner:reset")
+        self.assertTrue(self.advance(reset)["data_reset"])
+        self.assertTrue(self.lifecycle.accept_control(command)["data_reset"])
+        self.assertIsNone(self.lifecycle.inspect(self.scope, include_reset_confirmation=True)["reset_data_revision"])
+        self.assertEqual(self.lifecycle.inspect(self.scope)["last_qualified"]["artifact_digest"], ARTIFACT)
+        self.assertEqual([row["action"] for row in self.driver.submissions], ["run", "stop", "reset"])
+
+        self.lifecycle.accept_control(self.control("resume", reset["revision"]))
+        history = self.lifecycle.read(self.scope, reset["command_id"], reset["operation_id"])
+        self.assertEqual(history["state"], "stale")
+        self.assertTrue(history["data_reset"])
+        self.assertEqual(history["owner_receipt_ref"], "owner:reset")
+        self.assertNotIn("endpoint_ref", history)
+        replay = self.lifecycle.accept_control(command)
+        self.assertEqual(replay["owner_receipt_ref"], history["owner_receipt_ref"])
+        self.assertEqual(replay["operation_id"], history["operation_id"])
+
+    def test_instance_pages_use_recorded_admission_and_skip_unqualified_runs(self):
+        def admit(scope):
+            return {"project_ref": scope["project_custody_ref"], "subject": {"kind": "delivery", "ref": "work-item-42"}}
+        def page(installation="local", after=None):
+            return self.lifecycle.list_instances(installation, after=after, limit=1, admit=admit)
+        run = self.lifecycle.accept_run(self.run_binding())
+        self.assertEqual(page()["instances"], [])
+        self.qualify(run)
+        stop = self.lifecycle.accept_control(self.control("stop", run["revision"]))
+        self.reply(stop, "stopped", compute_released=True)
+        self.advance(stop)
+        other = {**self.scope, "project_custody_ref": "project:other", "repository_id": 43}
+        self.create_setup(other)
+        next_run = self.lifecycle.accept_run(self.run_binding(2, other))
+        self.reply(next_run, "ready", artifact_digest=ARTIFACT, instance_ref="project:other-instance", owner_receipt_ref="owner:other")
+        self.lifecycle.advance(other, next_run["command_id"], next_run["operation_id"])
+        first = page()
+        self.assertIsNotNone(first["next_after"])
+        second = page(after=first["next_after"])
+        self.assertIsNone(second["next_after"])
+        self.assertEqual({item["project_ref"] for item in first["instances"] + second["instances"]},
+                         {"project:root", "project:other"})
+        self.assertEqual(page("other-installation")["instances"], [])
+
+    def test_idle_stop_uses_the_recorded_activity_clock_instead_of_reads(self):
+        self.lifecycle.clock = lambda: "2026-11-29T10:00:00Z"
+        run = self.lifecycle.accept_run(self.run_binding())
+        self.qualify(run)
+        self.lifecycle.clock = lambda: "2026-11-29T10:00:40Z"
+        self.lifecycle.note_activity(self.scope, run["operation_id"])
+        self.lifecycle.clock = lambda: "2026-11-29T10:01:10Z"
+        admit = lambda scope: {"project_ref": scope["project_custody_ref"]}
+        self.assertIsNone(self.lifecycle.accept_idle_stop(self.scope, 60, admit))
+        self.lifecycle.inspect(self.scope)
+        self.lifecycle.observe(self.scope, run["command_id"], run["operation_id"])
+        self.lifecycle.clock = lambda: "2026-11-29T10:01:40Z"
+        stop = self.lifecycle.accept_idle_stop(self.scope, 60, admit)
+        self.assertEqual(stop["reason"], "idle")
+        self.assertEqual(self.lifecycle.accept_idle_stop(self.scope, 60, admit)["operation_id"], stop["operation_id"])
+        self.reply(stop, "stopped", compute_released=True)
+        self.assertEqual(self.advance(stop)["state"], "stopped")
+        self.assertEqual(self.lifecycle.inspect(self.scope)["last_qualified"]["artifact_digest"], ARTIFACT)
 
     def test_failed_update_keeps_prior_build_and_one_active_project(self):
         original = self.lifecycle.accept_run(self.run_binding())
@@ -372,6 +452,39 @@ class ProjectSandboxTests(unittest.TestCase):
         aggregate = WorkloadLimits(1900, 1024, 1280, 3600)
         self.recipe = SandboxRecipe(IMAGE, IMAGE, build, serve, aggregate, 6144, 512)
         self.sandbox = ProjectSandbox("sha256:" + "a" * 64, "project-operation:" + "b" * 64, self.recipe)
+
+    def test_selected_logs_require_the_recorded_pod_uid_and_keep_the_output_bound(self):
+        sandbox = self.sandbox
+        record = {"command_id": "run:logs", "operation_id": sandbox.operation,
+                  "binding": {"scope_digest": sandbox.scope}}
+        metadata = {"uid": "expected", "annotations": {"platform.project/scope": sandbox.scope,
+                                                        "platform.project/operation": sandbox.operation}}
+        class Kube:
+            replacement = False
+            calls = 0
+
+            def get(self, _kind, _name, _namespace):
+                return {"metadata": {**metadata, "uid": "foreign" if self.replacement else metadata["uid"]}}
+
+            def logs(self, _namespace, _pod, lines, maximum):
+                assert (lines, maximum) == (1, 4)
+                self.calls += 1
+                return b"abcdef"
+
+        with tempfile.TemporaryDirectory() as path:
+            kube = Kube()
+            driver = ProjectSandboxDriver(Path(path), kube=kube, snapshot_root=Path(path), cache_root=Path(path),
+                                          authorize=lambda _record, **_args: {"recipe": self.recipe},
+                                          dependency_approval=lambda *_args: None)
+            receipt = driver._receipt(sandbox.operation)
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps({**record, "state": "ready", "scope_digest": sandbox.scope,
+                                           "pod_name": "verified-pod", "pod_uid": metadata["uid"]}))
+            self.assertEqual(driver.read_logs(record, stream="primary", lines=1, byte_limit=4),
+                             {"text": "abcd", "truncated": True})
+            kube.replacement = True
+            self.assertIsNone(driver.read_logs(record, stream="primary", lines=1, byte_limit=4))
+            self.assertEqual(kube.calls, 1)
 
     def test_pods_have_no_host_access_and_network_policy_is_same_project_only(self):
         build = self.sandbox.build_pod("node-frontend", "apps/web")

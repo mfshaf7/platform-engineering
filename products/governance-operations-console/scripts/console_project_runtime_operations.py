@@ -57,8 +57,11 @@ class ProjectRuntimeOperations:
         return self.directory / f"{key}.json"
 
     def _load(self, scope):
+        return self._load_path(self._path(scope))
+
+    def _load_path(self, path):
         try:
-            fd = os.open(self._path(scope), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             return {"version": 1, "active_scope": None, "projects": {}, "commands": {}}
         with os.fdopen(fd, "rb") as stream:
@@ -136,10 +139,15 @@ class ProjectRuntimeOperations:
             return self._retain(state, key, project, binding, "run", binding)
 
     def accept_control(self, command):
-        if (not isinstance(command, dict) or command.keys() != CONTROL_FIELDS
+        if not isinstance(command, dict):
+            raise ProjectRuntimeError("Choose a control for the current project revision.")
+        action = command.get("action")
+        fields = CONTROL_FIELDS | ({"confirmed_data_revision"} if action == "reset" else set())
+        if (command.keys() != fields
                 or not identifier(command["command_id"]) or not identifier(command["operation_id"], OPERATION)
-                or command["action"] not in ("stop", "resume") or type(command["expected_revision"]) is not int):
-            raise ProjectRuntimeError("Choose Stop or Resume for the current project revision.")
+                or action not in ("stop", "resume", "reset") or type(command["expected_revision"]) is not int
+                or (action == "reset" and not matches_digest(command["confirmed_data_revision"]))):
+            raise ProjectRuntimeError("Choose a supported control and confirm the exact data revision for Reset.")
         scope = command["scope"]
         key = scope_key(scope)
         with self._lock(scope), self.operations.lock(f"project-runtime-scope:{key}"):
@@ -154,12 +162,84 @@ class ProjectRuntimeOperations:
             qualified = project["qualified"]
             if qualified is None or qualified["binding"]["scope"] != scope:
                 raise ProjectRuntimeError("No preserved build exists for the admitted project scope.")
-            action = command["action"]
-            if (action == "resume" and project["state"] != "stopped") or (action == "stop" and project["state"] != "ready"):
+            if (action in ("resume", "reset") and project["state"] != "stopped") or (action == "stop" and project["state"] != "ready"):
                 raise ProjectRuntimeError("The current project state cannot perform this action.")
+            target = None
+            if action == "reset":
+                target = self.driver.reset_target(qualified)
+                if target is None or self._data_revision(scope, project, target) != command["confirmed_data_revision"]:
+                    raise ProjectRuntimeError("Review the current stopped instance data before confirming Reset.")
             if action == "resume":
                 self._setup_current(qualified["binding"])
-            return self._retain(state, key, project, command, action, qualified["binding"])
+            return self._retain(state, key, project, command, action, qualified["binding"], reset_target=target)
+
+    def _data_revision(self, scope, project, target):
+        return digest({"scope": scope, "revision": project["revision"], "data": target})
+
+    def note_activity(self, scope, operation_id):
+        key = scope_key(scope)
+        with self._lock(scope):
+            state = self._load(scope)
+            project = state["projects"].get(key)
+            if project is None or project["state"] != "ready":
+                return
+            current = state["commands"].get(project["current_command"])
+            if current is None or current["operation_id"] != operation_id or current["state"] != "ready":
+                return
+            now = self.clock()
+            elapsed = self._idle_elapsed(project, current, now)
+            if elapsed is None or elapsed > 0:
+                project["last_activity_at"] = now
+                self._write(scope, state)
+
+    @staticmethod
+    def _idle_elapsed(project, current, now):
+        previous = project.get("last_activity_at") or current["observed_at"]
+        try:
+            return (datetime.fromisoformat(now) - datetime.fromisoformat(previous)).total_seconds()
+        except (TypeError, ValueError):
+            return None
+
+    def idle_scopes(self):
+        for path in self.directory.glob("*.json"):
+            if not re.fullmatch(r"[a-f0-9]{64}", path.stem):
+                continue
+            state = self._load_path(path)
+            project = state["projects"].get(state["active_scope"])
+            row = state["commands"].get(project["current_command"]) if project else None
+            if row and project["state"] == "ready" and (
+                    row["state"] == "ready" or row.get("reason") == "idle" and row["state"] in ("preparing", "unknown")):
+                scope = row["binding"]["scope"]
+                if self._path(scope) != path or scope_key(scope) != state["active_scope"]:
+                    raise ProjectRuntimeError("The retained runtime is not bound to this installation.")
+                yield scope
+
+    def accept_idle_stop(self, scope, timeout, admit):
+        key = scope_key(scope)
+        with self._lock(scope), self.operations.lock(f"project-runtime-scope:{key}"):
+            state = self._load(scope)
+            project = state["projects"].get(key)
+            if not project or state["active_scope"] != key or project["state"] != "ready":
+                return None
+            row = state["commands"].get(project["current_command"])
+            if not row or row["binding"]["scope"] != scope or not project["qualified"]:
+                return None
+            if row.get("reason") == "idle" and row["state"] in ("preparing", "unknown"):
+                admission = admit(scope)
+                return self._projection(row) if admission["project_ref"] == row["binding"]["project_ref"] else None
+            if row["state"] != "ready":
+                return None
+            elapsed = self._idle_elapsed(project, row, self.clock())
+            if elapsed is None or elapsed < timeout:
+                return None
+            admission = admit(scope)
+            if admission["project_ref"] != row["binding"]["project_ref"]:
+                return None
+            identity = digest({"action": "idle-stop", "operation_id": row["operation_id"], "revision": project["revision"]})[7:]
+            command = {"command_id": f"idle-stop:{identity}", "operation_id": f"project-operation:{identity}",
+                       "action": "stop", "scope": scope, "expected_revision": project["revision"]}
+            result = self._retain(state, key, project, command, "stop", project["qualified"]["binding"], reason="idle")
+            return result
 
     def _check_capacity(self, state, key, project):
         if state["active_scope"] not in (None, key):
@@ -168,7 +248,7 @@ class ProjectRuntimeOperations:
         if current and current["state"] not in ("ready", "failed", "stopped"):
             raise ProjectRuntimeError("Read the original project operation before starting another action.")
 
-    def _retain(self, state, key, project, command, action, binding):
+    def _retain(self, state, key, project, command, action, binding, *, reset_target=None, reason=None):
         if project["qualified"] and project["qualified"]["binding"]["scope"] != binding["scope"]:
             raise ProjectRuntimeError("The existing runtime data belongs to a different admitted scope.")
         project["revision"] += 1
@@ -179,6 +259,10 @@ class ProjectRuntimeOperations:
             "observed_at": self.clock(), "revision": project["revision"], "observation": None,
             "previous": project["qualified"],
         }
+        if reset_target is not None:
+            record["reset_target"] = reset_target
+        if reason is not None:
+            record["reason"] = reason
         state["commands"][record["command_id"]] = record
         state["active_scope"] = key
         self._write(binding["scope"], state)
@@ -190,13 +274,19 @@ class ProjectRuntimeOperations:
                 "scope_digest": binding["scope_digest"], "manifest_digest": binding["snapshot"]["manifest_digest"],
                 "configuration_revision": binding["setup"]["configuration_revision"],
                 "state": record["state"], "observed_at": record["observed_at"], "revision": record["revision"],
+                **({"reason": record["reason"]} if "reason" in record else {}),
                 **{key: value for key, value in (record["observation"] or {}).items()
-                   if key in {"instance_ref", "owner_receipt_ref", "endpoint_ref", "log_ref"}}}
+                   if key in {"instance_ref", "owner_receipt_ref", "endpoint_ref", "log_ref", "data_reset"}}}
 
     def _current_projection(self, record, project):
         if project["current_command"] != record["command_id"]:
-            # Preserve the original binding without advertising a historical instance as running.
-            return self._projection({**record, "state": "stale", "observation": None, "observed_at": self.clock()})
+            # A completed Reset remains provable after a later command replaces it.
+            observation = record["observation"] or {}
+            reset_evidence = None
+            if record["action"] == "reset" and observation.get("data_reset") is True:
+                reset_evidence = {"data_reset": True, "owner_receipt_ref": observation["owner_receipt_ref"]}
+            return self._projection({**record, "state": "stale", "observation": reset_evidence,
+                                     "observed_at": self.clock()})
         return self._projection(record)
 
     def read(self, scope, command_id, operation_id):
@@ -240,7 +330,7 @@ class ProjectRuntimeOperations:
                 return self._projection({**row, "observation": current_observation, "observed_at": self.clock()})
             return self._current_projection(row, project)
 
-    def inspect(self, scope):
+    def inspect(self, scope, *, include_reset_confirmation=False):
         state = self._load(scope)
         project = state["projects"].get(scope_key(scope))
         if project is None:
@@ -249,17 +339,76 @@ class ProjectRuntimeOperations:
         if record["binding"]["scope"] != scope:
             raise ProjectRuntimeError("The current project scope differs from the retained operation.")
         qualified = project["qualified"]
-        return {"revision": project["revision"], "last_qualified": None if qualified is None else {
+        data_revision = None
+        if include_reset_confirmation and record["state"] == project["state"] == "stopped" and qualified is not None:
+            try:
+                target = self.driver.reset_target(qualified)
+            except (OSError, ValueError, RuntimeError):
+                target = None
+            if target is not None:
+                data_revision = self._data_revision(scope, project, target)
+        return {"revision": project["revision"],
+                **({"reset_data_revision": data_revision} if include_reset_confirmation else {}),
+                "last_qualified": None if qualified is None else {
                     "source": qualified["binding"]["source"], "source_manifest_digest": qualified["binding"]["snapshot"]["manifest_digest"],
                     "configuration_revision": qualified["binding"]["setup"]["configuration_revision"],
                     "artifact_digest": qualified["artifact_digest"], "instance_ref": qualified["instance_ref"],
                 }, "operation": self._projection(record)}
+
+    def list_instances(self, installation_id, *, after, limit, admit):
+        """Page retained instances without observing every workload."""
+        if (not identifier(installation_id) or type(limit) is not int or not 1 <= limit <= 50
+                or (after is not None and (not isinstance(after, str) or not re.fullmatch(r"[a-f0-9]{64}", after)))):
+            raise ProjectRuntimeError("Choose a valid instance page in this installation.")
+        state = self._load({"installation_id": installation_id})
+        instances = []
+        next_after = None
+        for key, project in sorted(state["projects"].items()):
+            if after is not None and key <= after:
+                continue
+            qualified = project["qualified"]
+            if qualified is None:
+                continue
+            row = state["commands"].get(project["current_command"])
+            if row is None:
+                raise ProjectRuntimeError("The retained project instance is incomplete.")
+            scope = row["binding"]["scope"]
+            if scope["installation_id"] != installation_id or scope_key(scope) != key:
+                raise ProjectRuntimeError("The retained project instance belongs to a different scope.")
+            try:
+                admission = admit(scope)
+            except ProjectRuntimeError:
+                # A withdrawn project must disappear from the current register.
+                continue
+            if admission["project_ref"] != row["binding"]["project_ref"]:
+                continue
+            if len(instances) == limit:
+                return {"instances": instances, "next_after": next_after}
+            instances.append({
+                "project_ref": admission["project_ref"],
+                "subject": admission["subject"],
+                "scope": scope,
+                "instance_ref": qualified["instance_ref"],
+                "operation": self._projection(row),
+            })
+            next_after = key
+        return {"instances": instances, "next_after": None}
 
     def _record(self, state, scope, command_id, operation_id):
         row = state["commands"].get(command_id)
         if row is None or row["operation_id"] != operation_id or row["binding"]["scope"] != scope:
             raise ProjectRuntimeError("No original operation exists for this admitted project scope.")
         return row
+
+    def read_logs(self, scope, command_id, operation_id, *, stream, lines, byte_limit):
+        if (stream not in ("primary", "api") or type(lines) is not int or not 1 <= lines <= 300
+                or type(byte_limit) is not int or not 1 <= byte_limit <= 65536):
+            raise ProjectRuntimeError("Choose a bounded log view for the selected operation.")
+        row = self._record(self._load(scope), scope, command_id, operation_id)
+        try:
+            return self.driver.read_logs(row, stream=stream, lines=lines, byte_limit=byte_limit)
+        except (OSError, ValueError, RuntimeError):
+            return None
 
     def advance(self, scope, command_id, operation_id):
         """Submit once, or reconcile from the owner's actual observation."""
@@ -298,7 +447,7 @@ class ProjectRuntimeOperations:
             return {"state": "unknown"}
         phase = observation.get("state")
         allowed = {"preparing", "building", "starting", "ready", "failed", "unknown"}
-        if row["action"] == "stop":
+        if row["action"] in ("stop", "reset"):
             allowed = {"preparing", "stopped", "failed", "unknown"}
         if not isinstance(phase, str) or phase not in allowed:
             return {"state": "unknown"}
@@ -315,6 +464,10 @@ class ProjectRuntimeOperations:
             result["artifact_digest"] = artifact
         if phase in ("failed", "stopped") and observation.get("compute_released") is not True:
             return {"state": "unknown"}
+        if phase == "stopped" and row["action"] == "reset":
+            if observation.get("data_reset") is not True or "owner_receipt_ref" not in result:
+                return {"state": "unknown"}
+            result["data_reset"] = True
         return result
 
     def _finish(self, state, key, project, row, observation):
@@ -324,9 +477,12 @@ class ProjectRuntimeOperations:
         row["observation"] = observation
         if phase == "ready":
             project["state"] = "ready"
+            project["last_activity_at"] = row["observed_at"]
             project["qualified"] = {"binding": row["binding"], "artifact_digest": observation["artifact_digest"],
                                     "instance_ref": observation["instance_ref"], "operation_id": row["operation_id"]}
         if phase == "stopped" or (phase == "failed" and project["state"] != "ready"):
             state["active_scope"] = None
             project["state"] = "stopped"
+        if observation.get("data_reset") is True:
+            project["qualified"] = {**project["qualified"], "data_reset": True}
         self._write(row["binding"]["scope"], state)

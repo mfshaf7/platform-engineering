@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 import threading
+import time
 
 from agent_source_instance import digest, invalid_constant, strict_object
 from console_project_preview import ProjectPreview
@@ -26,6 +27,8 @@ ACTION_PATHS = {
     "/v1/console-operations/project-runtime/settings/inspect": "inspect_settings",
     "/v1/console-operations/project-runtime/settings/save": "save_settings",
     "/v1/console-operations/project-runtime/instance/read": "read_instance",
+    "/v1/console-operations/project-runtime/instances/read": "list_instances",
+    "/v1/console-operations/project-runtime/operation/logs": "read_logs",
     "/v1/console-operations/project-runtime/control": "control",
 }
 INPUT_BYTES = 32768
@@ -74,6 +77,9 @@ class ProjectRuntimeProvider:
         if preview_port is not None and (type(preview_port) is not int or not 1024 <= preview_port <= 65535):
             raise ProjectRuntimeError("The reviewed browser preview port is invalid.")
         preview = ProjectPreview(preview_port, owner_guard=owner_guard) if preview_port is not None else None
+        idle_seconds = configured.get("idle_stop_seconds")
+        if idle_seconds is not None and (type(idle_seconds) is not int or idle_seconds < 1 or preview is None):
+            raise ProjectRuntimeError("Idle Stop requires a reviewed positive duration and browser activity source.")
 
         def admitted(scope):
             identity = scope_key(scope)
@@ -140,10 +146,37 @@ class ProjectRuntimeProvider:
         driver = ProjectSandboxDriver(private / "operations", kube=K3sProjectClient(), snapshot_root=snapshot_root,
                                       cache_root=cache_root, authorize=authorize, dependency_approval=approved_dependencies,
                                       preview=preview)
-        return cls(ProjectRuntimeOperations(store, driver=driver,
+        provider = cls(ProjectRuntimeOperations(store, driver=driver,
                    browser_address=driver.browser_address if preview is not None else None), admit=admitted,
                    source_limits=limits["source_limits"], owner_guard=owner_guard, settings=settings,
                    setup_source=setup_source)
+        if idle_seconds is not None:
+            interval = max(1, min(15, idle_seconds // 4))
+            driver.preview_activity = lambda record: provider.lifecycle.note_activity(
+                record["binding"]["scope"], record["operation_id"])
+            threading.Thread(target=provider._watch_idle, args=(idle_seconds, interval), daemon=True).start()
+        return provider
+
+    def _check_idle(self, seconds):
+        for scope in self.lifecycle.idle_scopes():
+            try:
+                result = self.lifecycle.accept_idle_stop(scope, seconds, self.admit)
+                if result is not None:
+                    if result["state"] == "unknown":
+                        self.lifecycle.observe(scope, result["command_id"], result["operation_id"])
+                    else:
+                        self._start_retained(scope, result)
+            except (OSError, ValueError, RecoveryDeferred):
+                continue
+
+    def _watch_idle(self, seconds, interval):
+        while True:
+            time.sleep(interval)
+            try:
+                with self.owner_guard():
+                    self._check_idle(seconds)
+            except (OSError, ValueError, RecoveryDeferred):
+                continue
 
     def _start_retained(self, scope, result):
         if result["state"] == "preparing":
@@ -258,13 +291,34 @@ class ProjectRuntimeProvider:
                 "changed": record["setup"]["configuration_revision"] != value["expected_revision"]}
 
     def read_instance(self, value):
-        admission = self._selected(value)
-        state = self.lifecycle.inspect(admission["scope"])
+        select_confirmation = isinstance(value, dict) and "include_reset_confirmation" in value
+        admission = self._selected(value, *("include_reset_confirmation",) if select_confirmation else ())
+        if select_confirmation and type(value["include_reset_confirmation"]) is not bool:
+            raise ProjectRuntimeError("Choose whether to include the Reset confirmation revision.")
+        include_reset = select_confirmation and value["include_reset_confirmation"]
+        state = self.lifecycle.inspect(admission["scope"], include_reset_confirmation=include_reset)
         if state is not None:
             current = state["operation"]
             state["operation"] = self.read({"scope": admission["scope"], "command_id": current["command_id"],
                                             "operation_id": current["operation_id"]})
+            if include_reset and state["operation"]["state"] != "stopped":
+                state["reset_data_revision"] = None
         return {"project_ref": admission["project_ref"], "subject": admission["subject"], "instance": state}
+
+    def list_instances(self, value):
+        if not isinstance(value, dict) or value.keys() != {"installation_id", "after", "limit"}:
+            raise ProjectRuntimeError("Choose a page of instances in this installation.")
+        return self.lifecycle.list_instances(value["installation_id"], after=value["after"],
+                                             limit=value["limit"], admit=self.admit)
+
+    def read_logs(self, value):
+        admission = self._selected(value, "command_id", "operation_id", "stream", "lines", "byte_limit")
+        if not identifier(value["command_id"]) or not identifier(value["operation_id"]):
+            raise ProjectRuntimeError("Choose the original project operation.")
+        logs = self.lifecycle.read_logs(admission["scope"], value["command_id"], value["operation_id"],
+                                        stream=value["stream"], lines=value["lines"], byte_limit=value["byte_limit"])
+        return {"project_ref": admission["project_ref"], "operation_id": value["operation_id"],
+                "command_id": value["command_id"], "stream": value["stream"], "logs": logs}
 
     def read(self, value):
         if not isinstance(value, dict) or value.keys() != {"scope", "command_id", "operation_id"}:
@@ -277,6 +331,6 @@ class ProjectRuntimeProvider:
 
     def control(self, command):
         if not isinstance(command, dict) or not isinstance(command.get("scope"), dict):
-            raise ProjectRuntimeError("Select the exact admitted project before Stop or Resume.")
+            raise ProjectRuntimeError("Select the exact admitted project before changing its instance.")
         self.admit(command["scope"])
         return self._start_retained(command["scope"], self.lifecycle.accept_control(command))

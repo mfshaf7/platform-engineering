@@ -1,6 +1,7 @@
 """Run the paired project through the broker and protected Platform owner on local K3s."""
 
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.server import ThreadingHTTPServer
 import json
@@ -53,7 +54,8 @@ http.createServer(async (_req,res) => {
 API = """import http from 'node:http';
 import {readFileSync} from 'node:fs';
 const version=readFileSync('built.txt','utf8').trim();
-http.createServer((_,res)=>res.end(version)).listen(Number(process.env.PORT),'0.0.0.0');
+http.createServer((_,res)=>res.end(version)).listen(Number(process.env.PORT),'0.0.0.0',
+  () => console.log('paired-proof selected API ready'));
 """
 
 
@@ -85,6 +87,19 @@ def serve_owner():
     policy = input['policy']
     store = platform.OperationStore(Path(input['store']))
     provider = ProjectRuntimeProvider.from_policy(policy,store)
+    if input.get('interrupt_reset_before_delete'):
+        kube = provider.lifecycle.driver.kube
+        remove = kube.remove_data_claim
+        interrupt = True
+
+        def interrupt_once(namespace, claim, uid):
+            nonlocal interrupt
+            if interrupt:
+                interrupt = False
+                raise OSError('Rehearsal interrupted immediately before deleting the confirmed data volume')
+            return remove(namespace, claim, uid)
+
+        kube.remove_data_claim = interrupt_once
     fixture=SimpleNamespace(policy=policy,source_version='disposable',project_runtime=provider)
     with patch.object(platform,'activation_is_current',return_value=True), \
             patch.object(platform.artifact_recovery,'blocked',return_value=None), \
@@ -295,7 +310,7 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                             'action': 'stop', 'expected_revision': checkpoint['revision']}
                     # Commit normal owner acceptance, then end this rehearsal process's
                     # dispatch opportunity before starting a fresh owner against its store.
-                    with patch.object(provider, '_start_retained', side_effect=lambda _, result: result):
+                    with patch.object(provider, '_start_retained', side_effect=lambda _, result, **_options: result):
                         status, accepted = post('control', stop)
                     assert status == 202 and accepted['state'] == 'preparing'
                     assert accepted['revision'] == checkpoint['revision'] + 1
@@ -303,7 +318,8 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                     server.shutdown()
                     thread.join(timeout=5)
                     with restarted_owner({'policy':policy,'store':str(store.root),'secret':secret,
-                                          'port_file':str(root/'fresh-owner-port.json')},root) as address:
+                                          'port_file':str(root/'fresh-owner-port.json'),
+                                          'interrupt_reset_before_delete':True},root) as address:
                         provider_url = address
                         status, interrupted = post('read', read)
                         assert status == 200 and interrupted['state'] == 'unknown'
@@ -336,11 +352,89 @@ def exercise(broker, *, failed_update=False, capacity=False, retained_data=False
                         assert again['data_claim']==claim
                         result=exec_js(again['api_pod_name'],"const fs=require('fs');console.log(JSON.stringify({data:fs.readFileSync('/project-data/witness.txt','utf8'), scratch:fs.existsSync('/tmp/scratch-witness.txt')}))")
                         assert json.loads(result)=={'data':'approved data','scratch':False}
+                        selected = {'scope': scope, 'project_ref': scope['project_custody_ref'], 'subject': subject}
+                        status, logs = post('operation/logs', {**selected, 'command_id': again['command_id'],
+                            'operation_id': again['operation_id'], 'stream': 'api', 'lines': 4, 'byte_limit': 512})
+                        assert status == 200 and 'paired-proof selected API ready' in logs['logs']['text']
+                        status, history = post('operation/logs', {**selected, 'command_id': old['command_id'],
+                            'operation_id': old['operation_id'], 'stream': 'api', 'lines': 4, 'byte_limit': 512})
+                        assert status == 200 and history['logs'] is None
+                        status, page = post('instances/read', {'installation_id': scope['installation_id'], 'after': None, 'limit': 1})
+                        assert status == 200 and page['next_after'] is None and len(page['instances']) == 1
+                        assert page['instances'][0]['operation']['operation_id'] == again['operation_id']
+
+                        second_stop = command('stop', resumed['confirmed']['revision'])
+                        assert not kube.list('pods', namespace)
+                        status, legacy_instance = post('instance/read', selected)
+                        assert status == 200 and 'reset_data_revision' not in legacy_instance['instance']
+                        status, instance = post('instance/read', {**selected, 'include_reset_confirmation': True})
+                        assert status == 200 and instance['instance']['reset_data_revision']
+                        reset = {'scope': scope, 'command_id': 'control:confirmed-reset',
+                                 'operation_id': 'project-operation:' + secrets.token_hex(32),
+                                 'action': 'reset', 'expected_revision': second_stop['confirmed']['revision'],
+                                 'confirmed_data_revision': instance['instance']['reset_data_revision']}
+                        assert post('control', {**reset, 'confirmed_data_revision': digest('stale data')})[0] == 409
+                        assert kube.get('persistentvolumeclaim', claim, namespace)['metadata']['uid'] == claim_before['metadata']['uid']
+                        reset_read = {key: reset[key] for key in ('scope', 'command_id', 'operation_id')}
+                        status, accepted_reset = post('control', reset)
+                        assert status == 202
+                        deadline = time.monotonic() + 30
+                        while time.monotonic() < deadline:
+                            status, interrupted = post('read', reset_read)
+                            if status == 200 and interrupted.get('state') == 'unknown':
+                                break
+                            time.sleep(1)
+                        assert status == 200 and interrupted['state'] == 'unknown', (status, interrupted)
+                        assert kube.get('persistentvolumeclaim', claim, namespace) is not None
+                        status, replay = post('control', reset)
+                        assert status == 202 and replay['operation_id'] == accepted_reset['operation_id']
+                        deadline = time.monotonic() + 120
+                        while time.monotonic() < deadline:
+                            status, cleared = post('read', reset_read)
+                            if status == 200 and cleared.get('data_reset') is True:
+                                break
+                            time.sleep(1)
+                        assert status == 200 and cleared['data_reset'] is True and cleared['state'] == 'stopped'
+                        assert cleared['operation_id'] == accepted_reset['operation_id']
+                        assert post('control', reset)[1]['operation_id'] == cleared['operation_id']
+                        assert kube.get('persistentvolumeclaim', claim, namespace) is None
+                        fresh = command('resume', cleared['revision'])
+                        fresh_runtime = get_run(fresh, '101')
+                        assert fresh_runtime['artifact_digest'] == old['artifact_digest']
+                        assert fresh_runtime['data_claim'] != claim
+                        assert exec_js(fresh_runtime['api_pod_name'],
+                                       "console.log(require('fs').existsSync('/project-data/witness.txt'))").strip() == 'false'
+                        status, history = post('read', reset_read)
+                        assert status == 200 and history['data_reset'] is True and history['state'] == 'stale'
+                        exec_js(fresh_runtime['api_pod_name'],
+                                "require('fs').writeFileSync('/project-data/after-reset.txt','preserve during idle stop')")
+                        activity = datetime.now(UTC)
+                        provider.lifecycle.clock = lambda: activity.isoformat()
+                        provider.lifecycle.note_activity(scope, fresh_runtime['operation_id'])
+                        provider.lifecycle.clock = lambda: (activity + timedelta(seconds=45)).isoformat()
+                        provider._check_idle(60)
+                        assert provider.lifecycle.inspect(scope)['operation']['operation_id'] == fresh_runtime['operation_id']
+                        assert post('instance/read', selected)[0] == 200
+                        provider.lifecycle.clock = lambda: (activity + timedelta(seconds=61)).isoformat()
+                        provider._check_idle(60)
+                        deadline = time.monotonic() + 120
+                        while time.monotonic() < deadline:
+                            idle = provider.lifecycle.inspect(scope)['operation']
+                            if idle['state'] == 'stopped':
+                                break
+                            time.sleep(1)
+                        assert idle['state'] == 'stopped' and idle['reason'] == 'idle'
+                        assert kube.list('pods', namespace) == []
+                        assert kube.get('persistentvolumeclaim', fresh_runtime['data_claim'], namespace) is not None
                     proof={'stopReleasedBothPods':True,'originalStopReadBackAfterOwnerRestart':True,
                         'resumeReusedOriginalArtifactAndSetup':True,'pairedApiReadSameData':True,
                         'scratchDisposed':True,'resumeWorkedWithoutBuildCache':True,'unconfirmedResetHttp':409,
                         'resetAttemptLeftStateAndDataUntouched':True,'volumeUidPreserved':True,
-                        'interruptedStopReadAsUnknown': True, 'failedUpdateRetainedData': True}
+                        'interruptedStopReadAsUnknown': True, 'failedUpdateRetainedData': True,
+                        'selectedLogsAndInstancePage': True, 'confirmedResetClearedOnlySelectedData': True,
+                        'staleResetRefused': True, 'sameResetOperationReplayed': True,
+                        'interruptedResetResumedAgainstOriginalClaim': True,
+                        'resumeAfterResetUsedOriginalBuild': True, 'idleStopFollowedActivityAndPreservedData': True}
                 elif failed_update:
                     invalid=command('run',1,'fails')
                     assert invalid['confirmed']['state']=='failed'

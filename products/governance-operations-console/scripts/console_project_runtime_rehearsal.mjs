@@ -50,7 +50,7 @@ if (!control) {
   assert.equal(dispatches,1);
   if (observation?.state!==expected) throw Error(JSON.stringify({state:observation?.state,accepted:acknowledgement.operation_id}));
 } else {
-  const commandId=`control:${proof.action}`;
+  const commandId=`control:${proof.action}:${proof.expected}`;
   const operationId="project-operation:"+digest(`${proof.project}:${commandId}`).slice(7);
   const input={scope:proof.scope,command_id:commandId,operation_id:operationId};
   const accepted=await api.controlProjectRuntime({...input,action:proof.action,expected_revision:proof.expected});

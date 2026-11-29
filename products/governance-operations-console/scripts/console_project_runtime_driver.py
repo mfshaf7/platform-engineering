@@ -46,6 +46,15 @@ class K3sProjectClient:
     def list(self, kind, namespace):
         return json.loads(self._call("-n", namespace, "get", kind, "-o", "json"))["items"]
 
+    def logs(self, namespace, pod, lines, byte_limit):
+        return self._call("-n", namespace, "logs", f"pod/{pod}",
+                          f"--tail={lines}", f"--limit-bytes={byte_limit + 1}")
+
+    def remove_data_claim(self, namespace, name, uid):
+        body = json.dumps({"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}).encode()
+        path = f"/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}"
+        self._call("delete", "--raw", path, "-f", "-", data=body)
+
     def wait_ready(self, namespace, name, seconds):
         self._call("-n", namespace, "wait", "--for=condition=Ready", f"pod/{name}",
                    f"--timeout={seconds}s", timeout=seconds + 10)
@@ -92,6 +101,7 @@ class ProjectSandboxDriver:
         self.authorize = authorize
         self.dependency_approval = dependency_approval
         self.preview = preview
+        self.preview_activity = None
 
     def _receipt(self, operation):
         return self.root / "sandbox-receipts" / f"{operation.split(':', 1)[1]}.json"
@@ -257,6 +267,8 @@ class ProjectSandboxDriver:
         receipt = json.loads(self._receipt(previous["operation_id"]).read_text(encoding="utf-8"))
         if receipt.get("artifact_digest") != previous["artifact_digest"] or receipt.get("state") != "ready":
             raise SandboxError("The prior build receipt does not match the retained runtime.")
+        if previous.get("data_reset") is True:
+            return {**receipt, "data_claim": None, "data_operation": None, "data_reset": True}
         return receipt
 
     def _check_claim(self, sandbox, name, operation):
@@ -266,12 +278,66 @@ class ProjectSandboxDriver:
                 or actual.get("platform.project/operation") != operation):
             raise SandboxError("The retained volume ownership no longer matches its qualified receipt.")
 
+    def reset_target(self, qualified):
+        if qualified.get("data_reset") is True:
+            return None
+        record = {"previous": qualified, "binding": qualified["binding"],
+                  "operation_id": qualified["operation_id"], "action": "reset"}
+        sandbox, _ = self._sandbox(record, retained=True)
+        prior = self._previous_receipt(record)
+        if not prior.get("data_claim") or self._compute_present(sandbox, prior):
+            return None
+        claim = self._confirmed_data_claim(sandbox, prior["data_claim"], prior["data_operation"])
+        if claim is None:
+            return None
+        meta = claim["metadata"]
+        if meta.get("deletionTimestamp") or not isinstance(meta.get("uid"), str) or not meta["uid"]:
+            return None
+        return {"claim": prior["data_claim"], "operation_id": prior["data_operation"], "uid": meta["uid"]}
+
+    def _confirmed_data_claim(self, sandbox, name, operation):
+        claim = self.kube.get("persistentvolumeclaim", name, sandbox.namespace)
+        if claim is None:
+            return None
+        metadata = claim.get("metadata", {})
+        marks = metadata.get("annotations", {})
+        if (marks.get("platform.project/scope") != sandbox.scope or marks.get("platform.project/operation") != operation
+                or metadata.get("labels", {}).get("app.kubernetes.io/managed-by") != "platform-project-runtime"):
+            raise SandboxError("The retained data claim no longer belongs to the reviewed project.")
+        return claim
+
+    def _reset_result(self, sandbox, record, *, dispatch):
+        prior = self._previous_receipt(record)
+        target = record["reset_target"]
+        if (self._compute_present(sandbox, prior) or prior.get("data_claim") != target["claim"]
+                or prior.get("data_operation") != target["operation_id"]):
+            return self._observation(record, "unknown")
+        claim = self._confirmed_data_claim(sandbox, target["claim"], target["operation_id"])
+        if claim is not None and dispatch:
+            metadata = claim.get("metadata", {})
+            if metadata.get("uid") != target["uid"] or metadata.get("deletionTimestamp") or any(
+                    volume.get("persistentVolumeClaim", {}).get("claimName") == target["claim"]
+                    for pod in self.kube.list("pods", sandbox.namespace) for volume in pod.get("spec", {}).get("volumes", [])):
+                return self._observation(record, "unknown")
+            self.kube.remove_data_claim(sandbox.namespace, target["claim"], target["uid"])
+            claim = self._confirmed_data_claim(sandbox, target["claim"], target["operation_id"])
+        if claim is not None:
+            return self._observation(record, "unknown")
+        return self._observation(record, "stopped", compute_released=True, data_reset=True,
+                                 owner_receipt_ref=f"platform-project-receipt:{sandbox.generation}")
+
     def _data(self, sandbox, policy, record, previous):
         size = policy.get("data_mib", 0)
         previous_claim = previous.get("data_claim") if previous else None
         if previous_claim is not None:
             self._check_claim(sandbox, previous_claim, previous["data_operation"])
         if record["action"] == "resume":
+            if previous.get("data_reset") is True:
+                if not size:
+                    return None, None
+                claim = sandbox.volume_name("data")
+                self._project_object(sandbox, sandbox.volume("data", size))
+                return claim, sandbox.operation
             if bool(previous_claim) != bool(size):
                 raise SandboxError("The retained project data policy changed. Review its current setup before Resume.")
             return previous_claim, previous["data_operation"]
@@ -407,7 +473,8 @@ class ProjectSandboxDriver:
         try:
             _, policy = self._sandbox(record, retained=True)
             return self.preview.expose(record["binding"]["scope_digest"], record["operation_id"], target,
-                                       embedding_origin=policy.get("embedding_origin"))
+                                       embedding_origin=policy.get("embedding_origin"),
+                                       activity=None if self.preview_activity is None else lambda: self.preview_activity(record))
         except (OSError, ValueError, SandboxError):
             return None
 
@@ -421,8 +488,11 @@ class ProjectSandboxDriver:
     def start(self, record):
         # Stop and Resume operate on the existing qualified instance or build.
         # A new source capture and build always need the current source subject.
-        sandbox, policy = self._sandbox(record, retained=record["action"] in ("stop", "resume"))
+        sandbox, policy = self._sandbox(record, retained=record["action"] in ("stop", "resume", "reset"))
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if record["action"] == "reset":
+            result = self._reset_result(sandbox, record, dispatch=True)
+            return self._retain(record, result) if result["state"] == "stopped" else result
         if record["action"] == "stop":
             prior = self._previous_receipt(record)
             self._release(sandbox, prior)
@@ -446,6 +516,8 @@ class ProjectSandboxDriver:
         try:
             result = json.loads(self._receipt(record["operation_id"]).read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            if record["action"] == "reset":
+                return self._reset_result(sandbox, record, dispatch=False)
             if record["action"] == "stop":
                 prior = self._previous_receipt(record)
                 if not self._compute_present(sandbox, prior) and not any(
@@ -458,3 +530,37 @@ class ProjectSandboxDriver:
                 or not self._api_ready(sandbox, result)):
             return self._observation(record, "unknown")
         return result
+
+    def read_logs(self, record, *, stream, lines, byte_limit):
+        """Read only the Pod named by this operation's own receipt."""
+        sandbox, _ = self._sandbox(record, retained=True)
+        try:
+            receipt = json.loads(self._receipt(record["operation_id"]).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return None
+        if (receipt.get("state") != "ready" or receipt.get("operation_id") != record["operation_id"]
+                or receipt.get("command_id") != record["command_id"] or receipt.get("scope_digest") != sandbox.scope):
+            return None
+        prefix = "api_" if stream == "api" else ""
+        pod_name = receipt.get(prefix + "pod_name")
+        pod_uid = receipt.get(prefix + "pod_uid")
+        if not isinstance(pod_name, str) or not isinstance(pod_uid, str):
+            return None
+
+        def owned_pod():
+            pod = self.kube.get("pod", pod_name, sandbox.namespace)
+            metadata = (pod or {}).get("metadata", {})
+            annotations = metadata.get("annotations", {})
+            return (metadata.get("uid") == pod_uid and annotations.get("platform.project/scope") == sandbox.scope
+                    and annotations.get("platform.project/operation") == record["operation_id"])
+
+        if not owned_pod():
+            return None
+        contents = self.kube.logs(sandbox.namespace, pod_name, lines, byte_limit)
+        if not owned_pod():
+            return None
+        selected = contents[:byte_limit].splitlines()[-lines:]
+        text = b"\n".join(selected).decode("utf-8", errors="replace")
+        # Replacement characters can expand invalid application bytes.
+        text = text.encode("utf-8")[:byte_limit].decode("utf-8", errors="ignore")
+        return {"text": text, "truncated": len(contents) > byte_limit}

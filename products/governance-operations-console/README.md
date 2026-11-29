@@ -77,6 +77,33 @@ qualified build. A new Run still requires the current source subject and an
 exact saved revision. A changed setup must qualify its own build before
 Resume.
 
+### Project instance management
+
+The admitted Platform provider pages recorded instances by installation
+without observing every workload. It reads details and up to 300 lines and
+64 KiB of output from the exact operation and Pod recorded by the owner.
+When a previous Pod has gone, its logs are unavailable. Use the saved
+operation result to inspect its history.
+
+Stop releases compute and keeps the reviewed build, settings, and data.
+Resume uses that same build and data. For a stopped instance with retained
+data, an instance read with `include_reset_confirmation` supplies the exact
+revision to confirm. Regular instance reads retain their existing response.
+Reset requires that revision and the current instance revision. It clears
+only the confirmed volume. The next Resume creates an empty volume for
+the same reviewed build. The original command result and earlier receipts
+remain available. Read the original operation after an interrupted reply.
+If its outcome is uncertain, explicitly continue the same confirmed Reset.
+The owner checks whether the volume is already gone and whether the original
+UID is still present before it can resume the effect.
+
+To use idle Stop in the admitted local composition, record a positive
+`project_runtime.idle_stop_seconds` alongside the reviewed browser preview
+port. The activity clock follows user-initiated preview navigation and
+successful application writes through that route. Status and health
+polling leave the clock alone. When the duration expires, Platform records
+and follows one Stop command against the current instance and keeps its data.
+
 ### Isolated project runtime evidence
 
 Use the reviewed Platform work branch and the reviewed Broker checkout with

@@ -122,6 +122,9 @@ class PreviewRequest(BaseHTTPRequestHandler):
                         forwarded.append((name, value))
                 if len(result) > RESPONSE_BYTES or not owner.current(route):
                     return self._reply(503, b"Run no longer available or output exceeds the preview limit")
+                if (200 <= response.status < 400 and (self.headers.get("Sec-Fetch-User") == "?1"
+                                                      or self.command not in {"GET", "HEAD"})):
+                    owner.record_activity(route)
                 return self._reply(response.status, result, forwarded, embedding_origin=route[3])
             finally:
                 upstream.close()
@@ -140,7 +143,7 @@ class ProjectPreview:
         self._server = None
         self._active = None
 
-    def expose(self, scope_digest, operation, resolve, *, embedding_origin=None):
+    def expose(self, scope_digest, operation, resolve, *, embedding_origin=None, activity=None):
         if embedding_origin is not None and not valid_embedding_origin(embedding_origin):
             raise ValueError("Preview embedding requires a reviewed exact loopback origin.")
         with self._lock:
@@ -149,7 +152,7 @@ class ProjectPreview:
                 threading.Thread(target=self._server.serve_forever, daemon=True).start()
             host = f"project-{scope_digest[7:55]}.localhost:{self._server.server_port}"
             if self._active is None or self._active[:2] != (operation, host) or self._active[3] != embedding_origin:
-                self._active = (operation, host, resolve, embedding_origin)
+                self._active = (operation, host, resolve, embedding_origin, activity)
             return f"http://{host}/"
 
     def withdraw(self, operation):
@@ -171,6 +174,16 @@ class ProjectPreview:
                 return route[2]()
         except (RecoveryDeferred, ValueError):
             return None
+
+    def record_activity(self, route):
+        if route[4] is None or not self.current(route):
+            return
+        try:
+            with self.owner_guard():
+                route[4]()
+        except (OSError, ValueError, RecoveryDeferred):
+            # Activity observation must never prevent an already-served request.
+            pass
 
     def close(self):
         with self._lock:

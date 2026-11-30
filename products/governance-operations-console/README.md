@@ -122,6 +122,20 @@ evidence acquisition, the reviewed delivery profile verifies each named case
 against both source revisions. A missing, incomplete or mismatched receipt
 leaves the case pending. Look at the original rehearsal error before retrying.
 
+For Windows browser qualification, collect the actual preview observations for
+the approved parent and saved source, browser storage isolation, and Reset
+followed by Cancel. Keep the observations in the private rehearsal directory.
+The document identifies the exact Platform, Broker, and Console revisions
+under `source_revisions`. Under `scenarios`, retain the observed
+`browser_isolation`, `visible_saved_source`, and `reset_cancel` results.
+Each result includes confirmed cleanup of its disposable resources.
+
+From the reviewed Platform checkout, use `console_project_runtime_evidence.py
+record-browser` with the exact three source revisions, the reviewed Console and
+Broker checkout paths, and the private observations file. Work Session
+**Verify runtime results** reads the sealed result for the named cases.
+Missing or mismatched observations leave those cases pending.
+
 ## Ownership
 
 The source-staged Epic 1332 extension composes the existing Purpose request

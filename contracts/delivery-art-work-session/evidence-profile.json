@@ -202,6 +202,75 @@
       "timeout_seconds": 30
     },
     {
+      "id": "project-runtime-qualification-browser-origin",
+      "kind": "runtime_and_live",
+      "name": "Approved browser origin and exact saved source",
+      "executable": "python3",
+      "args": [
+        "products/governance-operations-console/scripts/console_project_runtime_evidence.py",
+        "verify-browser",
+        "browser-origin",
+        "--platform-head",
+        "{{head_commit}}",
+        "--broker-head",
+        "ef98d869fc8be2af9a510040c677ded504f9f3d5",
+        "--console-head",
+        "033085522e963d35b4becdfae1892b9161c71899"
+      ],
+      "fidelity": "sandbox-runtime",
+      "conformance_binding": "matching-fidelity",
+      "conformance_case_ids": [
+        "cases-055ccd81-d26b-4c2c-8f80-00ff6980d2cb"
+      ],
+      "timeout_seconds": 90
+    },
+    {
+      "id": "project-runtime-qualification-browser-isolation",
+      "kind": "runtime_and_live",
+      "name": "Preview browser isolation",
+      "executable": "python3",
+      "args": [
+        "products/governance-operations-console/scripts/console_project_runtime_evidence.py",
+        "verify-browser",
+        "browser-isolation",
+        "--platform-head",
+        "{{head_commit}}",
+        "--broker-head",
+        "ef98d869fc8be2af9a510040c677ded504f9f3d5",
+        "--console-head",
+        "033085522e963d35b4becdfae1892b9161c71899"
+      ],
+      "fidelity": "sandbox-runtime",
+      "conformance_binding": "matching-fidelity",
+      "conformance_case_ids": [
+        "cases-bf961701-5bd8-4a8d-a627-aee63b3c9e96"
+      ],
+      "timeout_seconds": 90
+    },
+    {
+      "id": "project-runtime-qualification-reset-cancel",
+      "kind": "runtime_and_live",
+      "name": "Cancel Reset and preserve data",
+      "executable": "python3",
+      "args": [
+        "products/governance-operations-console/scripts/console_project_runtime_evidence.py",
+        "verify-browser",
+        "reset-cancel",
+        "--platform-head",
+        "{{head_commit}}",
+        "--broker-head",
+        "ef98d869fc8be2af9a510040c677ded504f9f3d5",
+        "--console-head",
+        "033085522e963d35b4becdfae1892b9161c71899"
+      ],
+      "fidelity": "sandbox-runtime",
+      "conformance_binding": "matching-fidelity",
+      "conformance_case_ids": [
+        "cases-3ff4e029-b6eb-4226-897e-f1d53a4f2a6e"
+      ],
+      "timeout_seconds": 90
+    },
+    {
       "id": "product-publication-platform-protocol-tests",
       "kind": "tests",
       "name": "Product Publication Platform positive and negative tests",

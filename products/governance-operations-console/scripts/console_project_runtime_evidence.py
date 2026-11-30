@@ -74,6 +74,30 @@ OBSERVATIONS = {
 }
 
 
+# Browser qualification is collected against the reviewed preview composition.
+# It uses a distinct three-owner source identity, so it cannot substitute for
+# the older two-owner paired-runtime rehearsal.
+BROWSER_OBSERVATIONS = {
+    "browser-origin": {
+        "browser_isolation": {"approvedParentRendered": True, "samePreviewPort": True, "distinctHosts": True},
+        "visible_saved_source": {"visibleExactSavedManifest": True},
+    },
+    "browser-isolation": {
+        "browser_isolation": {
+            "otherParentBlocked": True, "parentWriteBlocked": True, "peerStorageSeparate": True,
+            "originalStoragePreserved": True, "parentStorageSeparate": True,
+            "samePreviewPort": True, "distinctHosts": True, "wrongHostTerminated": True,
+            "consoleSentinelWriteCount": 0,
+        },
+    },
+    "reset-cancel": {
+        "reset_cancel": {
+            "cancelled": True, "readyToConfirm": True, "mutations": 0,
+            "volumeUidPreserved": True, "retainedDataReadable": True,
+        },
+    },
+}
+
 class EvidenceError(ValueError):
     """The owner could not prove an operating case."""
 
@@ -103,8 +127,8 @@ def require_checkout(repo: Path, head: str, *, clean: bool = False) -> None:
         raise EvidenceError("Run the rehearsal from a clean exact source checkout.")
 
 
-def require_observations(case: str, scenarios: dict) -> None:
-    for scenario, required in OBSERVATIONS[case].items():
+def require_observations(case: str, scenarios: dict, requirements=OBSERVATIONS) -> None:
+    for scenario, required in requirements[case].items():
         observed = scenarios.get(scenario)
         if not isinstance(observed, dict) or observed.get("disposableNamespacesRemoved") is not True:
             raise EvidenceError(f"The rehearsal for {scenario} is missing or its cleanup is unconfirmed.")
@@ -143,7 +167,7 @@ def record_rehearsal(root: Path, source: dict[str, str], scenarios: dict) -> Pat
     return write_rehearsal(root, source, "completed", scenarios)
 
 
-def verify_case(root: Path, source: dict[str, str], case: str) -> str:
+def verify_case(root: Path, source: dict[str, str], case: str, requirements=OBSERVATIONS) -> str:
     try:
         with directory_fd(root) as directory:
             require_private(os.fstat(directory))
@@ -171,8 +195,32 @@ def verify_case(root: Path, source: dict[str, str], case: str) -> str:
     scenarios = receipt.get("scenarios")
     if not isinstance(scenarios, dict):
         raise EvidenceError("The rehearsal receipt has no recorded observations.")
-    require_observations(case, scenarios)
+    require_observations(case, scenarios, requirements)
     return seal
+
+
+def record_browser_rehearsal(root: Path, source: dict[str, str], collected: dict) -> Path:
+    if (not isinstance(collected, dict) or collected.keys() != {"source_revisions", "scenarios"}
+            or collected["source_revisions"] != source or not isinstance(collected["scenarios"], dict)):
+        raise EvidenceError("Browser observations must identify the exact Platform, Broker and Console source.")
+    scenarios = collected["scenarios"]
+    for case in BROWSER_OBSERVATIONS:
+        require_observations(case, scenarios, BROWSER_OBSERVATIONS)
+    source_digest = scenarios["visible_saved_source"].get("manifest")
+    if not isinstance(source_digest, str) or re.fullmatch(r"sha256:[a-f0-9]{64}", source_digest) is None:
+        raise EvidenceError("The browser must display the exact retained source manifest.")
+    return write_rehearsal(root, source, "completed", scenarios)
+
+
+def read_browser_observations(path: Path) -> dict:
+    with directory_fd(path.parent) as directory:
+        require_private(os.fstat(directory))
+        with bounded_file(directory, path.name, MAX_RECEIPT_BYTES) as (stream, size):
+            require_private(os.fstat(stream.fileno()))
+            value = stream.read(MAX_RECEIPT_BYTES + 1)
+            if len(value) != size:
+                raise EvidenceError("The browser observations changed during readback.")
+    return json.loads(value, object_pairs_hook=strict_object, parse_constant=invalid_constant)
 
 
 def run_rehearsal(source: dict[str, str], broker: Path) -> Path:
@@ -208,6 +256,18 @@ def main() -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     verify = commands.add_parser("verify", help="Read back a named case for the exact reviewed revision.")
     verify.add_argument("case", choices=OBSERVATIONS)
+    browser = commands.add_parser("verify-browser", help="Read an exact reviewed Windows browser qualification case.")
+    browser.add_argument("case", choices=BROWSER_OBSERVATIONS)
+    browser.add_argument("--platform-head", required=True)
+    browser.add_argument("--broker-head", required=True)
+    browser.add_argument("--console-head", required=True)
+    record_browser = commands.add_parser("record-browser", help="Seal already collected owner browser observations.")
+    record_browser.add_argument("--platform-head", required=True)
+    record_browser.add_argument("--broker-head", required=True)
+    record_browser.add_argument("--console-head", required=True)
+    record_browser.add_argument("--broker-checkout", type=Path, required=True)
+    record_browser.add_argument("--console-checkout", type=Path, required=True)
+    record_browser.add_argument("--observations", type=Path, required=True)
     rehearse = commands.add_parser("rehearse", help="Exercise the paired runtime in disposable namespaces.")
     rehearse.add_argument("--broker-checkout", type=Path, required=True)
     for command in (verify, rehearse):
@@ -215,6 +275,23 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        if args.action in {"record-browser", "verify-browser"}:
+            source = source_identity(args.platform_head, args.broker_head)
+            if COMMIT.fullmatch(args.console_head) is None:
+                raise EvidenceError("Browser qualification requires an exact Console revision.")
+            source["governance-operations-console"] = args.console_head
+            require_checkout(REPO_ROOT, args.platform_head, clean=args.action == "record-browser")
+            if args.action == "record-browser":
+                if os.environ.get("OOS_DELIVERY_ART_EVIDENCE_MODE") == "verification-only":
+                    raise EvidenceError("Collect the isolated owner observations before requesting browser verification.")
+                require_checkout(args.broker_checkout.resolve(), args.broker_head, clean=True)
+                require_checkout(args.console_checkout.resolve(), args.console_head, clean=True)
+                observation_path = args.observations.absolute()
+                print(record_browser_rehearsal(RECEIPT_ROOT, source, read_browser_observations(observation_path)))
+                return 0
+            seal = verify_case(RECEIPT_ROOT, source, args.case, BROWSER_OBSERVATIONS)
+            print(json.dumps({"case": args.case, "source_revisions": source, "receipt_digest": seal}))
+            return 0
         source = source_identity(args.platform_head, REVIEWED_BROKER_REVISION)
         require_checkout(REPO_ROOT, args.platform_head, clean=args.action == "rehearse")
         if args.action == "verify":
@@ -227,7 +304,7 @@ def main() -> int:
         require_checkout(broker, REVIEWED_BROKER_REVISION, clean=True)
         print(run_rehearsal(source, broker))
         return 0
-    except (EvidenceError, ActivationError) as error:
+    except (OSError, ValueError, ActivationError) as error:
         print(f"Project runtime evidence unavailable. {error}", file=sys.stderr)
         return 1
 

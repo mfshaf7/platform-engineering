@@ -1429,3 +1429,42 @@ stay on that host, the route refuses other hosts, and the response disables
 embedding. An unavailable owner, workload, or route leaves the Console
 without a confirmed address. Remove the port setting through the supported
 composition rollback to withdraw this browser access path.
+
+## Shared project runtime publication
+
+Through #1415, use the same complete-runtime activation and the scoped
+private Platform provider. Prepare one owner review with the final #1409
+qualification and #1413 isolation evidence, exact owner revisions, the
+configuration digest, the existing execution paths it replaces, and the
+prior composition that can restore those paths.
+
+The composed Security review's `project_runtime_activation` front matter
+records `status`, `gate_id`, `reviewed_revisions`, `reviewed_platform_tree`,
+and `configuration_digest`. The gate is
+`gate:1384-publication-checkpoint`. Only `accepted` for the exact composed
+source and configuration enables this runtime. Leave the acceptance absent
+or `revoked` to withhold it. Qualification and a successful core startup
+are separate evidence.
+
+Keep `project-runtime-publication.json` under the existing complete-runtime
+`private/` directory with mode `0600`. Its file SHA-256 is the reviewed
+configuration digest. Its `settings` object carries the qualified sandbox
+recipe and source, input, cache, preview and idle limits. Its `admissions`
+array carries each exact `scope`, source `subject`, `project_ref` and
+`data_mib`, with a reviewed `max_data_mib` where needed. If setup requires a
+Git inspection, include its exact `setup_checkout` and `setup_commit`.
+Reuse the existing owner-approved cache and setup custody. Keep this file,
+checkout paths, and project identifiers in private operational storage.
+
+Before live activation, rehearse the selected source and configuration on
+disposable scopes via the normal Console Run, recovery readback and Stop.
+Check that Broker and Platform use the same project and scope and that an
+unlisted scope is refused. Verify the rollback withdraws Broker bindings and
+restores the previous accepted execution while preserving Studio projects,
+saved source, operation history, and declared volumes. Reconcile any live
+instances through the existing Stop and readback path before withdrawing
+their access. For a withdrawal, apply the reviewed revocation with the
+same composition before returning to the prior accepted source. Verify
+the Broker binding is absent and the original Studio entry points work.
+Retire a superseded path only after its replacement and rollback have
+both been demonstrated.

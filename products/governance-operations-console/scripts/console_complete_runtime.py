@@ -2170,6 +2170,8 @@ def restart(policy: dict[str, Any]) -> Path:
 
 
 def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
+    from console_project_runtime_publication import BINDINGS_ENV
+
     ns = namespace(policy)
     deployment = f"deployment/{policy['runtime']['oos_deployment']}"
     names = [
@@ -2185,6 +2187,7 @@ def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
         "OOS_PLATFORM_OPERATION_SECURITY_DECISION_REVISION",
         "OOS_PLATFORM_OPERATION_SECURITY_DECISION_URI",
         "OOS_PLATFORM_OPERATION_STATE_ROOT",
+        BINDINGS_ENV,
         "OOS_REPOSITORY_CUSTODY_ENABLED",
         "OOS_REPOSITORY_CUSTODY_STATE_ROOT",
         "OOS_REPOSITORY_PROVISIONING_INSTALLATION_TOKEN",

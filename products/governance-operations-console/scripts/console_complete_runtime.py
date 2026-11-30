@@ -1549,6 +1549,8 @@ def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str) 
         "k3s", "kubectl", "-n", ns, "set", "env",
         f"deployment/{runtime['oos_deployment']}", f"--from=secret/{SECRET_NAME}",
     ])
+    from console_project_runtime_publication import broker_environment
+
     run([
         "k3s", "kubectl", "-n", ns, "set", "env",
         f"deployment/{runtime['oos_deployment']}",
@@ -1561,6 +1563,7 @@ def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str) 
             f"{repository_wgcf['port']}"
         ),
         f"WGCF_REPOSITORY_CUSTODY_CALLER_ID={repository_wgcf['caller_id']}",
+        broker_environment(policy.get("project_runtime")),
     ])
     run([
         "k3s", "kubectl", "-n", ns, "rollout", "restart",

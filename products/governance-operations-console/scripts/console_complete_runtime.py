@@ -506,6 +506,12 @@ def resolve_security_decision(policy: dict[str, Any]) -> tuple[dict[str, Any], d
     if durable_composition.enabled(policy):
         resolved["durable_orchestration"]["activation_evidence"] = decision["durable_orchestration"]
         durable_composition.accepted_binding(resolved)
+    from console_project_runtime_publication import resolve as resolve_project_publication
+
+    resolved.pop("project_runtime", None)
+    project_runtime = resolve_project_publication(review, decision, decision_digest, PRIVATE_ROOT)
+    if project_runtime is not None:
+        resolved["project_runtime"] = project_runtime
     activation = resolved_activation_policy(resolved)
     return resolved, activation
 
@@ -1543,6 +1549,8 @@ def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str) 
         "k3s", "kubectl", "-n", ns, "set", "env",
         f"deployment/{runtime['oos_deployment']}", f"--from=secret/{SECRET_NAME}",
     ])
+    from console_project_runtime_publication import broker_environment
+
     run([
         "k3s", "kubectl", "-n", ns, "set", "env",
         f"deployment/{runtime['oos_deployment']}",
@@ -1555,6 +1563,7 @@ def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str) 
             f"{repository_wgcf['port']}"
         ),
         f"WGCF_REPOSITORY_CUSTODY_CALLER_ID={repository_wgcf['caller_id']}",
+        broker_environment(policy.get("project_runtime")),
     ])
     run([
         "k3s", "kubectl", "-n", ns, "rollout", "restart",
@@ -2161,6 +2170,8 @@ def restart(policy: dict[str, Any]) -> Path:
 
 
 def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
+    from console_project_runtime_publication import BINDINGS_ENV
+
     ns = namespace(policy)
     deployment = f"deployment/{policy['runtime']['oos_deployment']}"
     names = [
@@ -2176,6 +2187,7 @@ def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
         "OOS_PLATFORM_OPERATION_SECURITY_DECISION_REVISION",
         "OOS_PLATFORM_OPERATION_SECURITY_DECISION_URI",
         "OOS_PLATFORM_OPERATION_STATE_ROOT",
+        BINDINGS_ENV,
         "OOS_REPOSITORY_CUSTODY_ENABLED",
         "OOS_REPOSITORY_CUSTODY_STATE_ROOT",
         "OOS_REPOSITORY_PROVISIONING_INSTALLATION_TOKEN",

@@ -34,6 +34,35 @@ ACTION_PATHS = {
 INPUT_BYTES = 32768
 
 
+def runtime_configuration(configured):
+    try:
+        fields = configured["recipe"]
+        recipe = SandboxRecipe(image=fields["image"], transfer_image=fields["transfer_image"],
+            build=WorkloadLimits(**fields["build"]), serve=WorkloadLimits(**fields["serve"]),
+            aggregate=WorkloadLimits(**fields["aggregate"]), storage_mib=fields["storage_mib"],
+            output_mib=fields["output_mib"], run_port=fields["run_port"])
+        limits = {key: configured[key] for key in
+                  ("source_limits", "input_mib", "cache_mib", "cache_bytes", "cache_expanded_bytes")}
+    except (KeyError, TypeError, ValueError) as error:
+        raise ProjectRuntimeError("The reviewed project runtime input limits are invalid.") from error
+    if any(type(limits[key]) is not int or limits[key] < 1
+           for key in ("input_mib", "cache_mib", "cache_bytes", "cache_expanded_bytes")):
+        raise ProjectRuntimeError("The reviewed project runtime input limits are invalid.")
+    source_limits = limits["source_limits"]
+    if not isinstance(source_limits, dict) or any(
+            type(source_limits.get(key)) is not int or not 0 < source_limits[key] <= 9007199254740991
+            for key in ("max_files", "max_bytes")):
+        raise ProjectRuntimeError("The reviewed project source limits are invalid.")
+    settings = ProjectRuntimeSettings(recipe, configured.get("settings", {}))
+    preview_port = configured.get("browser_preview_port")
+    if preview_port is not None and (type(preview_port) is not int or not 1024 <= preview_port <= 65535):
+        raise ProjectRuntimeError("The reviewed browser preview port is invalid.")
+    idle_seconds = configured.get("idle_stop_seconds")
+    if idle_seconds is not None and (type(idle_seconds) is not int or idle_seconds < 1 or preview_port is None):
+        raise ProjectRuntimeError("Idle Stop requires a reviewed positive duration and browser activity source.")
+    return recipe, limits, settings, preview_port, idle_seconds
+
+
 class ProjectRuntimeProvider:
     def __init__(self, lifecycle, *, admit, source_limits, owner_guard=nullcontext, settings=None, setup_source=None):
         self.lifecycle = lifecycle
@@ -60,38 +89,26 @@ class ProjectRuntimeProvider:
         private = Path(policy["runtime_state_root"]) / "project-runtime"
         snapshot_root = private / "snapshots"
         cache_root = private / "approved-dependencies"
-        recipe_fields = configured.get("recipe")
-        if not isinstance(recipe_fields, dict):
-            raise ProjectRuntimeError("The reviewed project runtime recipe is unavailable.")
-        try:
-            recipe = SandboxRecipe(image=recipe_fields["image"], transfer_image=recipe_fields["transfer_image"],
-                build=WorkloadLimits(**recipe_fields["build"]), serve=WorkloadLimits(**recipe_fields["serve"]),
-                aggregate=WorkloadLimits(**recipe_fields["aggregate"]), storage_mib=recipe_fields["storage_mib"],
-                output_mib=recipe_fields["output_mib"], run_port=recipe_fields["run_port"])
-            limits = {key: configured[key] for key in ("source_limits", "input_mib", "cache_mib", "cache_bytes", "cache_expanded_bytes")}
-        except (KeyError, TypeError, ValueError) as error:
-            raise ProjectRuntimeError("The reviewed project runtime input limits are invalid.") from error
-        settings = ProjectRuntimeSettings(recipe, configured.get("settings", {}))
+        recipe, limits, settings, preview_port, idle_seconds = runtime_configuration(configured)
         setups = ProjectSetupStore(store)
-        preview_port = configured.get("browser_preview_port")
-        if preview_port is not None and (type(preview_port) is not int or not 1024 <= preview_port <= 65535):
-            raise ProjectRuntimeError("The reviewed browser preview port is invalid.")
         preview = ProjectPreview(preview_port, owner_guard=owner_guard) if preview_port is not None else None
-        idle_seconds = configured.get("idle_stop_seconds")
-        if idle_seconds is not None and (type(idle_seconds) is not int or idle_seconds < 1 or preview is None):
-            raise ProjectRuntimeError("Idle Stop requires a reviewed positive duration and browser activity source.")
+
+        reviewed_admissions = configured.get("reviewed_admissions")
 
         def admitted(scope):
             identity = scope_key(scope)
-            try:
-                with directory_fd(private / "admitted-scopes") as directory:
-                    with bounded_file(directory, f"{identity}.json", INPUT_BYTES) as (stream, size):
-                        raw = stream.read(INPUT_BYTES + 1)
-                if len(raw) != size:
-                    raise ValueError("changed admission")
-                record = json.loads(raw, object_pairs_hook=strict_object, parse_constant=invalid_constant)
-            except (OSError, ValueError) as error:
-                raise ProjectRuntimeError("The current Platform project admission is unavailable.") from error
+            if reviewed_admissions is not None:
+                record = reviewed_admissions.get(identity)
+            else:
+                try:
+                    with directory_fd(private / "admitted-scopes") as directory:
+                        with bounded_file(directory, f"{identity}.json", INPUT_BYTES) as (stream, size):
+                            raw = stream.read(INPUT_BYTES + 1)
+                    if len(raw) != size:
+                        raise ValueError("changed admission")
+                    record = json.loads(raw, object_pairs_hook=strict_object, parse_constant=invalid_constant)
+                except (OSError, ValueError) as error:
+                    raise ProjectRuntimeError("The current Platform project admission is unavailable.") from error
             subject = record.get("subject") if isinstance(record, dict) else None
             if (not isinstance(record, dict) or record.get("scope") != scope or record.get("security_decision_digest") != security_digest
                     or record.get("visibility") != "internal" or record.get("lane") != "local-dev-integration"

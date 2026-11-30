@@ -506,6 +506,12 @@ def resolve_security_decision(policy: dict[str, Any]) -> tuple[dict[str, Any], d
     if durable_composition.enabled(policy):
         resolved["durable_orchestration"]["activation_evidence"] = decision["durable_orchestration"]
         durable_composition.accepted_binding(resolved)
+    from console_project_runtime_publication import resolve as resolve_project_publication
+
+    resolved.pop("project_runtime", None)
+    project_runtime = resolve_project_publication(review, decision, decision_digest, PRIVATE_ROOT)
+    if project_runtime is not None:
+        resolved["project_runtime"] = project_runtime
     activation = resolved_activation_policy(resolved)
     return resolved, activation
 

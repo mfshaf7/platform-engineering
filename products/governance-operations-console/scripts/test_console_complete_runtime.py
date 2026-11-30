@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import base64
 import fcntl
+from hashlib import sha256
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import uuid
 from unittest.mock import patch
 from unittest.mock import Mock
 from types import SimpleNamespace
+import yaml
 
 
 SCRIPT = Path(__file__).with_name("console_complete_runtime.py")
@@ -28,9 +30,63 @@ SPEC = importlib.util.spec_from_file_location("console_complete_runtime", SCRIPT
 assert SPEC and SPEC.loader
 runtime = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runtime)
+import console_project_runtime_publication as publication
 
 
 class CompleteRuntimeTests(unittest.TestCase):
+    def test_reviewed_project_publication_uses_one_admission_in_broker_and_platform(self):
+        decision = {"reviewed_revisions": {"platform-engineering": "a" * 40},
+                    "reviewed_trees": {"platform-engineering": "b" * 40}}
+        decision_digest = "sha256:" + "c" * 64
+        scope = {"installation_id": "local:publication", "project_custody_ref": "project:release",
+                 "repository_id": 42, "app_root": "app", "dependency_paths": [], "environment_ref": "devint:release"}
+        admission = {"scope": scope, "subject": {"kind": "delivery", "ref": "work-item-42"},
+                     "project_ref": "project:release", "data_mib": 32}
+        resource = {"cpu_millis": 100, "memory_mib": 128, "temporary_mib": 128, "deadline_seconds": 60}
+        aggregate = {**resource, "cpu_millis": 300, "memory_mib": 384, "temporary_mib": 384}
+        image = "example.invalid/node@sha256:" + "d" * 64
+        settings = {
+            "recipe": {"image": image, "transfer_image": image, "build": resource, "serve": resource,
+                       "aggregate": aggregate, "storage_mib": 512, "output_mib": 64, "run_port": 3000},
+            "source_limits": {"max_files": 32, "max_bytes": 65536, "max_manifest_bytes": 65536},
+            "input_mib": 64, "cache_mib": 64, "cache_bytes": 65536, "cache_expanded_bytes": 65536,
+        }
+        raw = json.dumps({"settings": settings, "admissions": [admission]}).encode()
+        acceptance = {"status": "accepted", "gate_id": publication.GATE,
+                      "reviewed_revisions": decision["reviewed_revisions"],
+                      "reviewed_platform_tree": decision["reviewed_trees"]["platform-engineering"],
+                      "configuration_digest": "sha256:" + sha256(raw).hexdigest()}
+
+        def review(values):
+            return "---\n" + yaml.safe_dump({"project_runtime_activation": values}) + "---\n"
+
+        with tempfile.TemporaryDirectory() as private:
+            root = Path(private)
+            source = root / publication.CONFIGURATION_FILE
+            source.write_bytes(raw)
+            source.chmod(0o600)
+            configured = publication.resolve(review(acceptance), decision, decision_digest, root)
+            binding = json.loads(publication.broker_environment(configured).partition("=")[2])
+            self.assertEqual(binding, [{key: admission[key] for key in ("scope", "subject", "project_ref")}])
+            provider = runtime.provider.ProjectRuntimeProvider.from_policy({
+                "runtime_state_root": str(root), "security": {"decision_digest": decision_digest},
+                "project_runtime": configured,
+            }, runtime.provider.OperationStore(root / "operations"))
+            self.assertEqual(provider.admit(scope), {**admission, "security_decision_digest": decision_digest,
+                                                    "visibility": "internal", "lane": "local-dev-integration"})
+            with self.assertRaisesRegex(runtime.provider.ProjectRuntimeError, "does not match"):
+                provider.admit({**scope, "repository_id": 43})
+            with self.assertRaisesRegex(RuntimeError, "does not cover"):
+                publication.resolve(review({**acceptance, "reviewed_platform_tree": "e" * 40}),
+                                    decision, decision_digest, root)
+            source.write_bytes(raw + b" ")
+            with self.assertRaisesRegex(RuntimeError, "reviewed private"):
+                publication.resolve(review(acceptance), decision, decision_digest, root)
+            self.assertIsNone(publication.resolve(review({**acceptance, "status": "revoked"}),
+                                                  decision, decision_digest, root))
+            self.assertEqual(publication.broker_environment(None), publication.BINDINGS_ENV + "-")
+            self.assertIsNone(publication.resolve("# Existing review", decision, decision_digest, root))
+
     def test_connection_refresh_requires_accepted_source_and_preserves_owner_runtime(self):
         policy = self.accepted_policy()
         with (

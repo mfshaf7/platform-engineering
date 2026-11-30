@@ -67,6 +67,25 @@ class ProjectRuntimeEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(evidence.EvidenceError, "private receipt custody"):
             evidence.verify_case(self.root, self.source, "retained-data")
 
+    def test_browser_cases_require_their_own_observations_and_exact_console_source(self):
+        source = {**self.source, "governance-operations-console": "c" * 40}
+        scenarios = {}
+        for required in evidence.BROWSER_OBSERVATIONS.values():
+            for scenario, fields in required.items():
+                scenarios.setdefault(scenario, {"disposableNamespacesRemoved": True}).update(fields)
+        scenarios["visible_saved_source"]["manifest"] = "sha256:" + "a" * 64
+        observations = {"source_revisions": source, "scenarios": scenarios}
+        evidence.record_browser_rehearsal(self.root, source, observations)
+        for case in evidence.BROWSER_OBSERVATIONS:
+            self.assertRegex(evidence.verify_case(self.root, source, case, evidence.BROWSER_OBSERVATIONS),
+                             r"^sha256:[a-f0-9]{64}$")
+        other = {**source, "governance-operations-console": "d" * 40}
+        with self.assertRaisesRegex(evidence.EvidenceError, "exact Platform, Broker and Console source"):
+            evidence.record_browser_rehearsal(self.root, other, observations)
+        scenarios["reset_cancel"]["mutations"] = 1
+        with self.assertRaisesRegex(evidence.EvidenceError, "mutations"):
+            evidence.record_browser_rehearsal(self.root, source, observations)
+
 
 if __name__ == "__main__":
     unittest.main()

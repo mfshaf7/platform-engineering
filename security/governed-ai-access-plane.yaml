@@ -111,6 +111,7 @@ access_plane:
         path: contracts/agent-console/model-response.schema.json
       allowed_task_kinds:
         - assistant_response
+        - runtime_diagnostics
   caller_identity:
     required_fields:
       - caller_id

@@ -524,6 +524,36 @@ model_profiles:
               - projection_receipt_ref
               - artifact_digest
               - content
+        runtime_diagnostics:
+          contract_ref: oos.agent-console.interaction.v1
+          contract_version: "1.0"
+          contract_source_ref:
+            repo: operator-orchestration-service
+            path: contracts/agent-console/manifest.json
+          instruction_owner_repo: operator-orchestration-service
+          instruction_source: caller
+          provider_output_schema_ref:
+            repo: platform-engineering
+            path: security/schemas/agent-console-response.schema.json
+          input_contract:
+            allowed_fields:
+              - task_instruction
+              - operator_prompt
+              - interaction_mode
+              - model_safe_packet
+              - session_binding
+            required_fields:
+              - task_instruction
+              - operator_prompt
+              - interaction_mode
+              - model_safe_packet
+              - session_binding
+            model_safe_packet_required_fields:
+              - packet_ref
+              - redaction_receipt_ref
+              - projection_receipt_ref
+              - artifact_digest
+              - content
     provider_output_schema_ref:
       repo: platform-engineering
       path: security/schemas/agent-console-response.schema.json

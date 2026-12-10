@@ -381,7 +381,8 @@ class ModelManagement:
                         for key, row in sorted(self.configuration.profiles.items()) if row.get("capability_id", key) == capability_id]
             capabilities.append({"capability_id": capability_id, "name": base.get("display_name", capability_id),
                                  "purpose": base["purpose"], "selected_profile_id": selected_id, "profiles": profiles})
-        return {**({"capabilities": capabilities} if capabilities else {}), "health": self.health(snapshot), "tasks": sorted(self.configuration.tasks), "backends": [
+        return {**({"capabilities": capabilities} if capabilities else {}), "health": self.health(snapshot), "tasks": sorted(self.configuration.tasks),
+                "routing": self.configuration.routing_projection(snapshot), "backends": [
             {"backend_id": key, "provider": value.get("provider"), "allowed_tasks": value["allowed_tasks"],
              "registered": key in registered, "account_login_supported": isinstance(self.backends.get(key), CodexBackend),
              "availability": "not-probed", **({"experimental": True, "qualification": "real-account-verification-pending",

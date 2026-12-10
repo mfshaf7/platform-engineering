@@ -291,14 +291,34 @@ class ModelConfiguration:
             if route is not None:
                 self.validate_route(config, route, task)
 
-    @staticmethod
-    def configured_route(config, task):
-        # Source assistance inherits the configured source-generation route.
-        parents = {
-            "prototype-source-authoring-v1/source_editor_assistance": "prototype-source-authoring-v1/prototype_source_authoring",
-            "source-realization-v1/source_editor_assistance": "source-realization-v1/source_realization",
+    ROUTING_PARENTS = {
+        "prototype-source-authoring-v1/source_editor_assistance": "prototype-source-authoring-v1/prototype_source_authoring",
+        "source-realization-v1/source_editor_assistance": "source-realization-v1/source_realization",
+    }
+
+    @classmethod
+    def route_source(cls, config, task):
+        if task in config["overrides"]:
+            return task
+        parent = cls.ROUTING_PARENTS.get(task)
+        return parent if parent in config["overrides"] else None
+
+    @classmethod
+    def configured_route(cls, config, task):
+        source = cls.route_source(config, task)
+        return config["default"] if source is None else config["overrides"][source]
+
+    def routing_projection(self, snapshot):
+        config = snapshot["configuration"]
+        return {
+            "configuration_revision": snapshot["revision"],
+            "configuration_digest": snapshot["digest"],
+            "tasks": {
+                task: {"source_task": self.route_source(config, task),
+                       "parent_task": self.ROUTING_PARENTS.get(task)}
+                for task in sorted(self.tasks)
+            },
         }
-        return config["overrides"].get(task, config["overrides"].get(parents.get(task), config["default"]))
 
     def validate_route(self, config: dict[str, Any], route: Any, task: str) -> None:
         closed(route, {"primary", "fallbacks", "on_exhausted"}, "task route")

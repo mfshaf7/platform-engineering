@@ -274,3 +274,14 @@ register. It uses the same bounded Agent Console profile family and admission
 path with a distinct task. The OOS owner enforces a selected read-only
 component scope. The Platform gateway continues to validate and audit the
 selected model route.
+
+
+### Effective routing readback
+
+The backend registry read reports which saved settings each workflow uses.
+The routing projection binds the complete task list to the configuration
+revision and digest. Source editor assistance first uses a direct override,
+then the parent source-authoring override, then the system default.
+An explicit null override selects the existing purpose-profile binding.
+The Broker discards a projection from a different configuration revision.
+A routing read does not test models or contact a provider.

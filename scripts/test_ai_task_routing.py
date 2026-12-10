@@ -87,6 +87,10 @@ class TaskRoutingTests(unittest.TestCase):
             selected = self.configuration.selection(self.configuration.snapshot(), child)
             self.assertEqual(selected["task"], child)
             self.assertEqual(selected["route"]["primary"], {"model_id": self.ids["cloud"], "effort": "high"})
+            projection = self.manager.describe_backends()["routing"]
+            self.assertEqual(projection["configuration_revision"], selected["revision"])
+            self.assertEqual(projection["configuration_digest"], selected["configuration_digest"])
+            self.assertEqual(projection["tasks"][child], {"parent_task": parent, "source_task": parent})
             self.command("routing.save", {"default": self.route("cloud"), "overrides": {parent: self.route("cloud"), child: self.route("local", effort="low")}})
             selected = self.configuration.selection(self.configuration.snapshot(), child)
             self.assertEqual(selected["route"]["primary"]["model_id"], self.ids["local"])

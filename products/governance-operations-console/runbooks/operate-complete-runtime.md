@@ -1014,6 +1014,16 @@ logging. Interrupted output is diagnostic evidence, never readiness or a result
 receipt. Preserve it while troubleshooting; normal status remains the acceptance
 check after startup finishes.
 
+The Console's **System Status** reads the separately projected startup journal
+beside the existing runtime observation file. Open **System details** and
+**View live logs** to inspect the latest startup or restart. The projection
+contains fixed phase and outcome codes with timestamps. The browser receives
+the reviewed Console revision after readiness succeeds. Private output,
+process identity and filesystem paths stay on the host. The Console uses
+current component observations alongside the startup outcome before showing
+Ready. If the Console itself is unavailable, use this host-side procedure and
+the retained user service journal.
+
 Use normal `ACTION=status` after startup. It must prove current source/artifact,
 consumed credentials and bindings, required owner projections and model registry;
 a running frontend or healthy homepage alone does not prove restored operation.
@@ -1468,3 +1478,18 @@ same composition before returning to the prior accepted source. Verify
 the Broker binding is absent and the original Studio entry points work.
 Retire a superseded path only after its replacement and rollback have
 both been demonstrated.
+
+### Component diagnostics in the Console
+
+Open **System details → Components** and select an observed service. Workload
+instance counts and observation times apply to the admitted Platform monitor.
+Service or workflow connectivity requires separate owner evidence.
+
+**View component logs** opens the Logs tab with that service selected. The
+existing independent refresh collects bounded condition transitions and
+allowlisted Kubernetes workload events for the same admitted objects. Event
+messages, pod logs, request bodies and raw workload output remain with their
+owners. Diagnostic collection is optional to readiness and reports its own
+freshness. The private safe journal retains up to 80 events per component for
+24 hours. A failed event query preserves previously admitted events and marks
+the source unavailable. For more detail use the component's owner runbook.

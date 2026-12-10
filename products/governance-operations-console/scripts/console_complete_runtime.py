@@ -39,6 +39,7 @@ import console_observation_refresh as observation_refresh
 import console_durable_composition as durable_composition
 import console_artifact_recovery as artifact_recovery
 import console_instance_records as instance_records
+import console_startup_log as startup_log
 
 
 PRODUCT_ROOT = Path(__file__).resolve().parents[1]
@@ -1946,6 +1947,11 @@ def reusable_operating_receipt(policy: dict[str, Any]) -> Path | None:
 
 
 def activate(policy: dict[str, Any]) -> Path:
+    with startup_log.track(STATE_ROOT, "activate") as journal:
+        return activate_runtime(policy, journal)
+
+
+def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) -> Path:
     policy, activation = resolve_security_decision(policy)
     require_activation_allowed(policy)
     (STATE_ROOT / "core-online.json").unlink(missing_ok=True)
@@ -1953,10 +1959,11 @@ def activate(policy: dict[str, Any]) -> Path:
     wait_runtime_dependencies(policy)
     write_resolved_policies(policy, activation)
     write_composition_supervisor(policy)
-    print("Console startup: checking runtime artifact integrity", flush=True)
+    journal.phase("integrity")
     integrity = artifact_recovery.startup(STATE_ROOT, run,
-        revision=policy['security']['reviewed_revisions']['governance-operations-console'])
-    print("Console startup: preparing model and workflow runtime", flush=True)
+        revision=policy['security']['reviewed_revisions']['governance-operations-console'],
+        on_recovery=lambda: journal.phase("repair"))
+    journal.phase("models-and-workflows")
     model_management.prepare(policy, repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
         operator_id=policy["platform_operation_provider"]["operator_id"],
         gateway_namespace="devint-governed-ai-gateway-" + operator(), run=run, vault_token=vault_token)
@@ -1965,20 +1972,20 @@ def activate(policy: dict[str, Any]) -> Path:
         security_repo=repo_path("security-architecture"), platform_repo=repo_path("platform-engineering"),
         oos_repo=repo_path("operator-orchestration-service"), run=run)
     refresh_record_authorities(policy)
-    print("Console startup: starting composition participants", flush=True)
+    journal.phase("services")
     if instance_records.enabled(policy):
         activation = yaml.safe_load((repo_path("platform-engineering") / "products/governance-operations-console/cross-domain-activation-policy.yaml").read_text())
         instance_records.prepare(policy, state_root=STATE_ROOT, gateway=cni_gateway(), provider_secret=credential(), wgcf_port=activation["owners"]["wgcf"]["local_port"])
     run(composition_command(policy, "up"))
     # Full composition startup may take longer than the data freshness window.
     refresh_record_authorities(policy)
-    print("Console startup: renewing scoped identities", flush=True)
+    journal.phase("connections")
     delivered = deliver_repository_provisioning_identity(policy)
     renew_workflow_credentials(policy, delivered)
     secret = credential()
     gateway = cni_gateway()
     write_provider_unit(policy, gateway, secret)
-    print("Console startup: checking consumed owner bindings", flush=True)
+    journal.phase("bindings")
     apply_kubernetes_binding(policy, gateway, secret)
     apply_record_authority_binding(policy)
     instance_records.bind(policy, state_root=STATE_ROOT, operator=operator(), run=run)
@@ -1991,7 +1998,7 @@ def activate(policy: dict[str, Any]) -> Path:
     require_publication_owner_bindings(policy)
     if observation_refresh.enabled(policy):
         observation_refresh.refresh(STATE_ROOT, operator=operator(), wait_for_existing=True)
-    print("Console startup: preparing and starting accepted frontend", flush=True)
+    journal.phase("frontend")
     run(cross_domain_command("activate"))
     # Confirm direct artifact/consumer readiness before enabling the provider.
     # Its intentionally blocked capabilities cannot be their own repair gate.
@@ -2002,7 +2009,7 @@ def activate(policy: dict[str, Any]) -> Path:
     if observation_refresh.enabled(policy):
         observation_refresh.install(repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
             unit_root=UNIT_ROOT, run=run)
-    print("Console startup: verifying complete runtime readiness", flush=True)
+    journal.phase("readiness")
     # Frontend preparation, artifact confirmation and provider reconciliation
     # can outlast record freshness. Re-observe owners before the final read.
     refresh_record_authorities(policy)
@@ -2010,6 +2017,7 @@ def activate(policy: dict[str, Any]) -> Path:
     print("Console core online; configured provider checks follow on the observation timer", flush=True)
     receipt('artifact-recovery', policy, {**artifact_recovery.journal(STATE_ROOT),
         'state': 'healthy', 'checked_images': integrity['checked_images'], 'owner_data_preserved': True})
+    journal.finish("ready", revision=policy["security"]["reviewed_revisions"]["governance-operations-console"])
     return result
 
 
@@ -2137,16 +2145,24 @@ def refresh_connections(policy: dict[str, Any]) -> Path:
 
 
 def restart(policy: dict[str, Any]) -> Path:
+    with startup_log.track(STATE_ROOT, "restart") as journal:
+        return restart_runtime(policy, journal)
+
+
+def restart_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) -> Path:
     policy, activation = resolve_security_decision(policy)
     write_resolved_policies(policy, activation)
     require_activation_allowed(policy)
     (STATE_ROOT / "core-online.json").unlink(missing_ok=True)
+    journal.phase("models-and-workflows")
     durable_composition.prepare(policy, workspace_root=WORKSPACE_ROOT, operator=operator(),
         security_repo=repo_path("security-architecture"), platform_repo=repo_path("platform-engineering"),
         oos_repo=repo_path("operator-orchestration-service"), run=run)
     refresh_record_authorities(policy)
+    journal.phase("connections")
     delivered = deliver_repository_provisioning_identity(policy)
     renew_workflow_credentials(policy, delivered)
+    journal.phase("services")
     run(["systemctl", "--user", "restart", UNIT_NAME])
     ns = namespace(policy)
     run([
@@ -2157,16 +2173,21 @@ def restart(policy: dict[str, Any]) -> Path:
         "k3s", "kubectl", "-n", ns, "rollout", "status",
         f"deployment/{policy['runtime']['oos_deployment']}", "--timeout=300s",
     ])
+    journal.phase("bindings")
     apply_record_authority_binding(policy)
     if observation_refresh.enabled(policy):
         observation_refresh.refresh(STATE_ROOT, operator=operator(), wait_for_existing=True)
+    journal.phase("frontend")
     run(cross_domain_command("restart"))
     write_active_marker(policy)
     write_repository_refresh_units()
     if observation_refresh.enabled(policy):
         observation_refresh.install(repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
             unit_root=UNIT_ROOT, run=run)
-    return status(policy, action="restart")
+    journal.phase("readiness")
+    result = status(policy, action="restart")
+    journal.finish("ready", revision=policy["security"]["reviewed_revisions"]["governance-operations-console"])
+    return result
 
 
 def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
@@ -2235,6 +2256,7 @@ def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
 
 
 def rollback(policy: dict[str, Any], *, cleanup: bool = False) -> Path:
+    startup_log.withdraw(STATE_ROOT)
     failures: list[str] = []
     # Stop renewal before revocation so a concurrent timer cannot restore it.
     for unit in (REPOSITORY_REFRESH_TIMER, REPOSITORY_REFRESH_SERVICE,
@@ -2447,7 +2469,7 @@ def refresh_observations(policy: dict[str, Any]) -> Path:
         raise RuntimeError("Runtime observation refresh requires the accepted active composition.")
     # The collector owns its own nonblocking lock. Credential renewal and
     # long-running owner workflows never delay the 120-second observations.
-    observation_refresh.refresh(STATE_ROOT, operator=operator())
+    observation_refresh.refresh(STATE_ROOT, operator=operator(), collect_diagnostics=True)
     refresh_provider_health(policy)
     return observation_refresh.paths(STATE_ROOT)[1]
 

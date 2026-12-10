@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import console_runtime_observations as observations
+import console_component_diagnostics as diagnostics
 
 SERVICE = "governance-console-observations.service"
 TIMER = "governance-console-observations.timer"
@@ -37,7 +38,7 @@ def bounded_runner(command):
         raise observations.ObservationError("Admitted workload observation timed out.") from None
 
 
-def refresh(state_root, *, operator, runner=bounded_runner, now=None, wait_for_existing=False):
+def refresh(state_root, *, operator, runner=bounded_runner, now=None, wait_for_existing=False, collect_diagnostics=False):
     root, runtime_path, health_path, receipt_path = paths(state_root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if root.is_symlink() or not root.is_dir() or root.stat().st_uid != os.geteuid():
@@ -67,6 +68,13 @@ def refresh(state_root, *, operator, runner=bounded_runner, now=None, wait_for_e
         observations.write_private_json(receipt_path, receipt)
         # Each replacement is atomic. A read spanning the health/receipt
         # replacements fails the existing exact-digest reader until coherent.
+        if collect_diagnostics:
+            try:
+                diagnostics.collect(root / "component-events.json", policy=policy, runtime=runtime,
+                                    operator=operator, runner=runner)
+            except (OSError, observations.ObservationError):
+                # Diagnostic collection has its own freshness and never invalidates health.
+                pass
         return {"runtime": observations.projection_summary(runtime, now=now), "product_health": receipt}
     finally:
         os.close(fd)

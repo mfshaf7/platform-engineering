@@ -313,12 +313,13 @@ def recheck_latched(root, run):
         return report
 
 
-def startup(root, run, *, revision=None):
+def startup(root, run, *, revision=None, on_recovery=lambda: None):
     check_failed = False
     retained_latch = False
     try:
         current = journal(root)
         if current['state'] == 'operator-required':
+            on_recovery()
             report = recheck_latched(root, run)
             if report is None:
                 retained_latch = True
@@ -336,6 +337,7 @@ def startup(root, run, *, revision=None):
             check_failed = remember_check_failure(root, exc)
             raise
         if report['status'] == 'corrupt':
+            on_recovery()
             report = recover_images(root, run, report)
         elif journal(root)['state'] == 'repairing':
             # Fresh trusted bytes can prove a replacement completed before a

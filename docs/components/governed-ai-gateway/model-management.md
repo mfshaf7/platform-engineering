@@ -266,3 +266,11 @@ metadata edits cannot silently remove prepared integration evidence. New capabil
 code remains a source-maintainer responsibility; a request is not an implementation.
 This extension is staged source/preview work, pending the fresh lifecycle Security
 assessment and exact operating acceptance. It adds no service, database or ART.
+
+System Health's **System Health troubleshooting** workflow uses
+`agent-console-assistant-v1/runtime_diagnostics`. Its model, reasoning effort
+and fallback selections are configured in the existing workflow routing
+register. It uses the same bounded Agent Console profile family and admission
+path with a distinct task. The OOS owner enforces a selected read-only
+component scope. The Platform gateway continues to validate and audit the
+selected model route.

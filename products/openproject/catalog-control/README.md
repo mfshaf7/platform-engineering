@@ -10,8 +10,26 @@ OpenProject Rails process:
 - `POST /v1/delivery-catalog/<catalog-item-id>/mutations`
 - `GET /v1/delivery-memberships/projection` (unpublished membership extension)
 - `POST /v1/delivery-memberships/mutations` (unpublished membership extension)
+- `GET /v1/delivery-execution/pi-projection` (candidate Delivery PI read)
 
 It does not expose a general OpenProject administration API.
+
+The Delivery PI read selects one recorded PI or Unscheduled. OpenProject
+groups the matching assignments under their visible original Epics and pages
+the Epic IDs before returning work-item facts. Current membership comes from
+the native Target PI field. Prior membership and a recorded exit come from
+native work-package journals. The native read returns no item descriptions or
+journal notes. The Broker applies Execution status and action rules.
+
+Requests accept `pi`, an optional `epic_id` for exact inspection, and
+`after` and `limit` for paging. Exact Epic inspection also provides the
+recorded and currently assigned item counts for its related PIs. A first-page
+request may include `review_pi` to count visible unfinished work still
+assigned to the indicated previous PI. The
+existing server-side request credential
+authenticates the transport. OpenProject independently applies the configured
+non-admin Delivery reader's native work-package visibility. The route cannot
+change a PI, assign a work item, or replay a carryover decision.
 
 The membership extension uses native Members services under the non-admin
 broker's Delivery-project permission. The browser cannot choose a project or

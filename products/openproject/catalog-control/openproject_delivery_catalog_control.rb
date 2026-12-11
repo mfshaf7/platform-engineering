@@ -14,6 +14,7 @@ module OpenprojectDeliveryCatalogControl
   PI_NAME = /\API-[0-9]{4}-[0-9]{2}\z/
   MAX_GENERATED_ITERATIONS = 100
   MUTATION_PATH = %r{\A/v1/delivery-catalog/([^/]+)/mutations\z}
+  EXECUTION_PI_PATH = "/v1/delivery-execution/pi-projection"
 
   class Error < StandardError
     attr_reader :code, :retryable, :status
@@ -827,21 +828,200 @@ module OpenprojectDeliveryCatalogControl
     end
   end
 
+  class ExecutionPIProjection
+    WORK_TYPES = ["Feature", "User story", "Defect", "Task", "Risk", "Milestone"].freeze
+    TERMINAL_STATUSES = %w[done retired].freeze
+    MAX_MEMBER_ROWS = 2048
+    NUMERIC_KEY = /\A(?:0|[1-9][0-9]{0,14})\z/
+
+    def initialize(contract:)
+      @project_identifier = contract.fetch("project_identifier")
+    end
+
+    def projection(query)
+      pi, after, limit, epic_id, review_pi = selection(query)
+      project = Project.find_by!(identifier: @project_identifier)
+      reader = User.find_by!(login: "operator-orchestration-service")
+      unless reader.active? && !reader.admin? && reader.allowed_in_project?(:view_work_packages, project)
+        raise Error.new(403, "execution_pi_read_forbidden", "Delivery work is unavailable to this connection.")
+      end
+
+      WorkPackage.transaction(isolation: :repeatable_read) do
+        WorkPackage.connection.execute("SET TRANSACTION READ ONLY")
+        read_page(project, reader, pi, after, limit, epic_id, review_pi)
+      end
+    end
+
+    private
+
+    def selection(query)
+      pi = query["pi"]
+      after = query.fetch("after", "0")
+      limit = query.fetch("limit", "25")
+      epic_id = query["epic_id"]
+      review_pi = query["review_pi"]
+      valid = (query.keys - %w[pi after limit epic_id review_pi]).empty? &&
+        [pi, after, limit, epic_id, review_pi].compact.all? { |value| value.is_a?(String) } &&
+        (pi == "unscheduled" || PI_NAME.match?(pi)) &&
+        NUMERIC_KEY.match?(after) && NUMERIC_KEY.match?(limit) && (1..25).cover?(limit.to_i) &&
+        (epic_id.nil? || (NUMERIC_KEY.match?(epic_id) && epic_id.to_i.positive? && after == "0")) &&
+        (review_pi.nil? || (PI_NAME.match?(review_pi) && review_pi != pi && after == "0" && epic_id.nil?))
+      raise Error.new(400, "execution_pi_selection_invalid", "Select a valid PI board page.") unless valid
+
+      [pi, after.to_i, limit.to_i, epic_id&.to_i, review_pi]
+    end
+
+    def read_page(project, reader, pi, after, limit, epic_id, review_pi)
+      pi_field = project.work_package_custom_fields.find_by!(name: "Target PI")
+      iteration_field = project.work_package_custom_fields.find_by!(name: "Iteration")
+      family_field = project.work_package_custom_fields.find_by!(name: "Initiative Family")
+      visible = WorkPackage.visible(reader).where(project_id: project.id)
+      work = visible.where(type_id: Type.where(name: WORK_TYPES).select(:id))
+      current_pi = CustomValue.where(customized_type: "WorkPackage", custom_field_id: pi_field.id)
+      journal_pi = Journal::CustomizableJournal.joins(:journal)
+        .where(custom_field_id: pi_field.id, journals: { journable_type: "WorkPackage", restricted: false })
+      members = members_in_scope(work, current_pi, journal_pi, pi)
+      hierarchy = WorkPackageHierarchy.where("generations > 0")
+      root_ids = hierarchy.where(descendant_id: members.select(:id)).select(:ancestor_id)
+      visible_epics = visible.where(parent_id: nil, type_id: Type.where(name: "Epic").select(:id))
+      roots = visible_epics.where(id: root_ids)
+      roots = roots.where(id: epic_id) if epic_id
+      roots = roots.where.not(status_id: terminal_status_ids) if pi == "unscheduled"
+      total = roots.count
+      root_page = roots.where("work_packages.id > ?", after).order(:id).limit(limit + 1)
+        .pluck(:id, :subject, :status_id)
+      selected = root_page.first(limit)
+      root_families = CustomValue.where(customized_type: "WorkPackage", customized_id: selected.map(&:first),
+        custom_field_id: family_field.id).pluck(:customized_id, :value).to_h
+      family_labels = family_field.custom_options.pluck(:id, :value).to_h { |id, label| [id.to_s, label] }
+      root_links = hierarchy.where(ancestor_id: selected.map(&:first), descendant_id: members.select(:id))
+        .order(:ancestor_id, :descendant_id).limit(MAX_MEMBER_ROWS + 1).pluck(:ancestor_id, :descendant_id)
+      if root_links.size > MAX_MEMBER_ROWS
+        raise Error.new(503, "execution_pi_members_unavailable", "The selected PI page exceeds the verified read size.")
+      end
+
+      member_ids = root_links.map(&:last)
+      texts = CustomValue.where(customized_type: "WorkPackage", customized_id: member_ids,
+        custom_field_id: [pi_field.id, iteration_field.id]).pluck(:customized_id, :custom_field_id, :value)
+        .to_h { |id, field, value| [[id, field], value.presence] }
+      moved = pi == "unscheduled" ? {} :
+        exits_from_pi(journal_pi, pi, member_ids.reject { |id| texts[[id, pi_field.id]] == pi }, pi_field.id)
+      items = members.where(id: member_ids).pluck(:id, :type_id, :status_id).index_by(&:first)
+      status_ids = selected.map(&:last) | items.values.map(&:last) | moved.values.map { |exit| exit.fetch("status_id") }.compact
+      statuses = Status.where(id: status_ids).pluck(:id, :name).to_h
+      types = Type.where(id: items.values.map { |row| row[1] }.uniq).pluck(:id, :name).to_h
+      parent_paths = WorkPackage.aggregate_ancestors(member_ids, reader)
+      grouped = root_links.group_by(&:first)
+      packages = selected.map do |id, title, status_id|
+        {
+          "id" => id, "title" => title, "status" => statuses.fetch(status_id),
+          "family" => family_labels[root_families[id]] || root_families[id].presence,
+          "items" => grouped.fetch(id, []).map do |_, item_id|
+            _, type_id, item_status = items.fetch(item_id)
+            ancestors = parent_paths[item_id].take_while { |item| item.project_id == project.id }.map(&:id)
+            unless ancestors.first == id
+              raise Error.new(503, "execution_pi_ancestry_unavailable", "Delivery could not verify the original Epic.")
+            end
+
+            movement = moved[item_id]
+            movement = movement.except("status_id").merge("status_before" => statuses.fetch(movement.fetch("status_id"))) if movement
+            {
+              "id" => item_id, "type" => types.fetch(type_id), "status" => statuses.fetch(item_status),
+              "ancestor_ids" => ancestors, "target_pi" => texts[[item_id, pi_field.id]],
+              "iteration" => texts[[item_id, iteration_field.id]], "move" => movement
+            }
+          end
+        }
+      end
+      {
+        "schema_version" => 1, "source" => "openproject-delivery-pi", "pi" => pi, "epic_id" => epic_id,
+        "packages" => packages, "total" => total, "next_after" => root_page.size > limit ? selected.last.first : nil,
+        "related_pis" => epic_id && selected.any? ? related_pis(hierarchy, work, current_pi, journal_pi, epic_id) : [],
+        "previous_review" => review_pi ? pending_review(work, visible_epics, hierarchy, current_pi, review_pi) : nil
+      }
+    end
+
+    def pending_review(work, epics, hierarchy, current_pi, pi)
+      inactive = Status.where("LOWER(name) IN (?)", TERMINAL_STATUSES + ["parked"]).select(:id)
+      descendants = hierarchy.where(ancestor_id: epics.where.not(status_id: inactive).select(:id)).select(:descendant_id)
+      committed = current_pi.where(value: pi).select(:customized_id)
+      count = work.where(id: committed).where(id: descendants).where.not(status_id: inactive).count
+      { "pi" => pi, "open_items" => count }
+    end
+
+    def related_pis(hierarchy, work, current_pi, journal_pi, epic_id)
+      descendants = hierarchy.where(ancestor_id: epic_id, descendant_id: work.select(:id)).select(:descendant_id)
+      assigned = current_pi.where(customized_id: descendants).where.not(value: [nil, ""])
+        .pluck(:customized_id, :value).group_by(&:last)
+      observed = journal_pi.where(journals: { journable_id: descendants }).where.not(value: [nil, ""])
+        .distinct.pluck("journals.journable_id", "customizable_journals.value").group_by(&:last)
+      (assigned.keys | observed.keys).grep(PI_NAME).sort.map do |target|
+        current = assigned.fetch(target, []).map(&:first)
+        historical = observed.fetch(target, []).map(&:first)
+        { "pi" => target, "recorded_item_count" => (current | historical).length, "assigned_item_count" => current.uniq.length }
+      end
+    end
+
+    def terminal_status_ids
+      Status.where("LOWER(name) IN (?)", TERMINAL_STATUSES).select(:id)
+    end
+
+    def members_in_scope(work, current_pi, journal_pi, pi)
+      if pi == "unscheduled"
+        assigned = current_pi.where.not(value: [nil, ""]).select(:customized_id)
+        return work.where.not(id: assigned).where.not(status_id: terminal_status_ids)
+      end
+
+      assigned = current_pi.where(value: pi).select(:customized_id)
+      recorded = journal_pi.where(value: pi).select("journals.journable_id")
+      work.where(id: assigned).or(work.where(id: recorded))
+    end
+
+    def exits_from_pi(journal_pi, pi, ids, field_id)
+      return {} if ids.empty?
+
+      last_in_pi = journal_pi.where(value: pi, journals: { journable_id: ids })
+        .select("DISTINCT ON (journals.journable_id) journals.journable_id, journals.version, journals.data_id")
+        .order("journals.journable_id, journals.version DESC")
+      next_changes = Journal.for_work_package.where(restricted: false)
+        .joins("INNER JOIN (#{last_in_pi.to_sql}) earlier ON earlier.journable_id = journals.journable_id AND earlier.version < journals.version")
+        .joins("INNER JOIN work_package_journals before_move ON before_move.id = earlier.data_id")
+        .joins(Journal.sanitize_sql_array([
+          "LEFT JOIN customizable_journals assigned_pi ON assigned_pi.journal_id = journals.id AND assigned_pi.custom_field_id = ?", field_id
+        ]))
+        .select("DISTINCT ON (journals.journable_id) journals.journable_id, journals.id, journals.created_at, assigned_pi.value AS destination_pi, before_move.status_id AS previous_status_id")
+        .order("journals.journable_id, journals.version")
+      next_changes.each_with_object({}) do |entry, result|
+        result[entry.journable_id] = {
+          "record_ref" => "openproject://work_packages/#{entry.journable_id}/activities/#{entry.id}",
+          "observed_at" => entry.created_at.utc.iso8601(6), "from_pi" => pi,
+          "to_pi" => entry.destination_pi.presence, "status_id" => entry.previous_status_id
+        }
+      end
+    end
+  end
+
   class Middleware
     def initialize(app)
       @app = app
       contract_path = ENV.fetch("OPENPROJECT_CATALOG_CONTROL_CONTRACT_PATH")
-      @service = Service.new(contract: JSON.parse(File.read(contract_path)))
-      @memberships = MembershipService.new(contract: JSON.parse(File.read(contract_path)))
+      contract = JSON.parse(File.read(contract_path))
+      @service = Service.new(contract: contract)
+      @memberships = MembershipService.new(contract: contract)
+      @execution_pi = ExecutionPIProjection.new(contract: contract)
     end
 
     def call(environment)
       path = environment.fetch("PATH_INFO", "")
       method = environment.fetch("REQUEST_METHOD", "GET")
-      return @app.call(environment) unless path == "/v1/delivery-catalog/projection" || path.match?(MUTATION_PATH) ||
+      return @app.call(environment) unless path == "/v1/delivery-catalog/projection" || path == EXECUTION_PI_PATH || path.match?(MUTATION_PATH) ||
         %w[/v1/delivery-memberships/projection /v1/delivery-memberships/mutations].include?(path)
 
       authenticate!(environment)
+      if method == "GET" && path == EXECUTION_PI_PATH
+        query = Rack::Utils.parse_query(environment.fetch("QUERY_STRING", ""))
+        return json(200, @execution_pi.projection(query))
+      end
       if method == "GET" && path == "/v1/delivery-memberships/projection"
         query = Rack::Utils.parse_query(environment.fetch("QUERY_STRING", ""))
         context = query.slice("caller_id", "operator_id")

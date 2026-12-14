@@ -1396,6 +1396,12 @@ not PodTemplate. New source/configuration or a real WGCF readiness-caller change
 can still require a rollout. Renewal success is not a claim that every active
 provider request completed; preserve unknown/completed journals without replay.
 
+The repository reader sends the version-checked Secret patch through
+`--patch-file /dev/stdin`. The installed kubectl treats a bare dash as a
+filename for this flag. Check the reader state in the renewal receipt and the
+consuming workload before treating delivery as complete. Keep tokens out of
+command arguments and logs.
+
 For an explicit renewal rehearsal, use the existing action with its force flag:
 
 ```bash

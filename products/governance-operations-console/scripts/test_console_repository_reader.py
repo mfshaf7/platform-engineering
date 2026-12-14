@@ -51,6 +51,10 @@ class ReaderMaintenanceTests(unittest.TestCase):
             self.install(token("ghs_rotated_metadata_only"), version="2")
             return SimpleNamespace(stdout="")
         if "patch" in args:
+            # kubectl patch treats "-" as a literal filename. Keep the credential
+            # on standard input and use the Linux path read by the live client.
+            self.assertEqual(args[args.index("--patch-file") + 1], "/dev/stdin")
+            self.assertNotIn(kwargs["input_value"], args)
             payload = json.loads(kwargs["input_value"])
             self.assertEqual(payload["metadata"]["resourceVersion"], self.secret["metadata"]["resourceVersion"])
             self.secret["data"].update(payload["data"])

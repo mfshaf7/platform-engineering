@@ -150,6 +150,14 @@ workflow permission is needed only for an actual workflow file write.
 
 ## Primary Operator Path
 
+`validate` checks the definition offline. When a canonical Workspace Governance
+checkout is available, it also checks the clean local main against the fetched
+main, the recorded schemas, repository identity and promotion lineage. A
+standalone checkout can only check the definition. An explicitly supplied
+historical file outside the canonical path must still match the original digest.
+Validation needs no credentials. Issuance separately verifies the current
+provider revision before and after reading the records.
+
 The Make target uses the cataloged persistent Vault operator endpoint
 `http://127.0.0.1:32200` by default. Use the documented `vault-ui`
 port-forward at `http://127.0.0.1:8220` only when the primary endpoint is

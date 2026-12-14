@@ -7,6 +7,10 @@ shared_paths:
       - bootstrap_vault.sh
       - dispatch_github_workflow_from_k3s_secret.sh
       - platform_checkpoint.py
+      - dev_storage.py
+      - dev_storage_images.py
+      - install_dev_storage.sh
+      - test_dev_storage.py
       - restore_checkpoint_source.py
       - test_platform_checkpoint.py
       - platform_drill.py
@@ -83,6 +87,7 @@ shared_paths:
       - bootstrap.md
       - deploy.md
       - automatic-checkpoints.md
+      - dev-storage.md
       - dev-integration-profiles.md
       - assess-environment-readiness.md
       - active-stack-runtime-drill.md

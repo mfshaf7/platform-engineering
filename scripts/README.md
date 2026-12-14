@@ -278,3 +278,7 @@ product directory:
 Do not add new product-specific scripts at the top level.
 
 See [Automatic checkpoints](../docs/runbooks/automatic-checkpoints.md) for the operator-local backup runner and source restore helper.
+
+Local workstation cache maintenance is opt-in. See the
+[development storage procedure](../docs/runbooks/dev-storage.md) for the
+operator and installed helper boundaries, retention and rollback.

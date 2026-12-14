@@ -1071,8 +1071,13 @@ WantedBy=timers.target
     run(["systemctl", "--user", "enable", "--now", REPOSITORY_REFRESH_TIMER])
 
 
-def refresh_repository_credentials(policy: dict[str, Any], *, force: bool = False) -> Path:
+def refresh_repository_credentials(policy: dict[str, Any], *, force: bool = False, scheduled: bool = False) -> Path:
     policy, activation = resolve_security_decision(policy)
+    # After= orders jobs, including failed jobs. In the gap before a retry
+    # active.json can still describe yesterday's healthy composition. Keep
+    # the existing latched recovery path accessible after a terminal failure.
+    if scheduled and not core_online(policy) and artifact_recovery.journal(STATE_ROOT)["state"] != "operator-required":
+        raise LifecycleBusy("credential renewal deferred until Console startup succeeds")
     require_materialized_policy(policy, activation)
     require_activation_allowed(policy)
     try:
@@ -1371,9 +1376,11 @@ def provider_service_path() -> str:
                      "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"))
 
 
-def require_provider_tools(policy: dict[str, Any] | None = None) -> None:
+def require_provider_tools(policy: dict[str, Any] | None = None, *, defer_docker: bool = False) -> None:
     path = provider_service_path()
-    tools = ("vault", "openssl", "git", "k3s", "docker")
+    tools = ("vault", "openssl", "git", "k3s")
+    if not defer_docker:
+        tools += ("docker",)
     if (policy or {}).get("purpose_profiles", {}).get("lifecycle", {}).get("enabled") is True:
         tools += ("node", "npm", "gh", "make")
     missing = [name for name in tools
@@ -1382,23 +1389,23 @@ def require_provider_tools(policy: dict[str, Any] | None = None) -> None:
         raise RuntimeError("Platform provider required tools unavailable: " + ", ".join(missing))
 
 
-def wait_runtime_dependencies(policy: dict[str, Any], *, timeout_seconds: float = 120) -> None:
+def wait_runtime_dependencies(policy: dict[str, Any], *, timeout_seconds: float = 300) -> None:
     """Wait for cold-boot dependencies without creating credentials or workloads."""
     path = provider_service_path()
     probes = [("Kubernetes API", "k3s", ["kubectl", "get", "--raw=/readyz"], "ok")]
     if model_management.enabled(policy):
         probes.insert(0, ("Docker daemon", "docker", ["info", "--format", "{{.ServerVersion}}"], None))
-    commands = []
-    for label, name, args, expected in probes:
-        executable = shutil.which(name, path=path)
-        if not executable:
-            raise RuntimeError(f"Console startup prerequisite tool unavailable: {name}")
-        commands.append((label, [executable, *args], expected))
     deadline = time.monotonic() + timeout_seconds
     waiting_logged = False
     while True:
         unavailable = []
-        for label, command, expected in commands:
+        for label, name, args, expected in probes:
+            # Docker Desktop mounts the WSL CLI asynchronously after login.
+            executable = shutil.which(name, path=path)
+            if not executable:
+                unavailable.append(f"{label} ({name} unavailable)")
+                continue
+            command = [executable, *args]
             try:
                 result = subprocess.run(command, capture_output=True, text=True,
                     check=False, timeout=max(0.1, min(5, deadline - time.monotonic())))
@@ -1417,7 +1424,7 @@ def wait_runtime_dependencies(policy: dict[str, Any], *, timeout_seconds: float 
         if not waiting_logged:
             print("Console startup waiting for: " + ", ".join(unavailable), flush=True)
             waiting_logged = True
-        time.sleep(min(2, remaining))
+        time.sleep(min(5, remaining))
 
 
 def write_provider_unit(policy: dict[str, Any], gateway: str, secret: str) -> None:
@@ -1434,7 +1441,7 @@ def write_provider_unit(policy: dict[str, Any], gateway: str, secret: str) -> No
     runtime_repo = repo_path("platform-engineering")
     unit = f"""[Unit]
 Description=Governance Console Platform operation provider
-After=network.target k3s.service
+After=network.target
 
 [Service]
 WorkingDirectory={runtime_repo}
@@ -1454,7 +1461,10 @@ WantedBy=default.target
     target = UNIT_ROOT / UNIT_NAME
     target.write_text(unit, encoding="utf-8")
     run(["systemctl", "--user", "daemon-reload"])
-    run(["systemctl", "--user", "enable", "--now", UNIT_NAME])
+    # User units cannot order against the system k3s unit. Only the
+    # supervisor has verified the private gateway and resolved credentials.
+    run(["systemctl", "--user", "disable", UNIT_NAME])
+    run(["systemctl", "--user", "start", UNIT_NAME])
 
 
 def publish_bindings(policy, patches):
@@ -1992,8 +2002,8 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
     policy, activation = resolve_security_decision(policy)
     require_activation_allowed(policy)
     (STATE_ROOT / "core-online.json").unlink(missing_ok=True)
-    require_provider_tools(policy)
     wait_runtime_dependencies(policy)
+    require_provider_tools(policy)
     write_resolved_policies(policy, activation)
     write_composition_supervisor(policy)
     journal.phase("integrity")
@@ -2010,18 +2020,20 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
         oos_repo=repo_path("operator-orchestration-service"), run=run)
     refresh_record_authorities(policy)
     journal.phase("services")
+    gateway = cni_gateway()
+    secret = credential()
+    write_provider_unit(policy, gateway, secret)
     if instance_records.enabled(policy):
         activation = yaml.safe_load((repo_path("platform-engineering") / "products/governance-operations-console/cross-domain-activation-policy.yaml").read_text())
-        instance_records.prepare(policy, state_root=STATE_ROOT, gateway=cni_gateway(), provider_secret=credential(), wgcf_port=activation["owners"]["wgcf"]["local_port"])
+        instance_records.prepare(policy, state_root=STATE_ROOT, gateway=gateway, provider_secret=secret, wgcf_port=activation["owners"]["wgcf"]["local_port"])
     run(composition_command(policy, "up"))
     # Full composition startup may take longer than the data freshness window.
     refresh_record_authorities(policy)
     journal.phase("connections")
     delivered = deliver_repository_provisioning_identity(policy)
     renew_workflow_credentials(policy, delivered)
-    secret = credential()
-    gateway = cni_gateway()
-    write_provider_unit(policy, gateway, secret)
+    if gateway != cni_gateway():
+        raise RuntimeError("the private gateway changed during startup")
     journal.phase("bindings")
     patches = []
     apply_kubernetes_binding(policy, gateway, secret, collect=patches.append)
@@ -2039,10 +2051,6 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
         observation_refresh.refresh(STATE_ROOT, operator=operator(), wait_for_existing=True)
     journal.phase("frontend")
     run(cross_domain_command("activate"))
-    # The retained supervisor starts these after the backends. Keep on-failure
-    # recovery and the independently visible frontend, without racing login.
-    run(["systemctl", "--user", "disable", "governance-console-cross-domain-oos.service",
-         "governance-console-cross-domain-wgcf.service"])
     # Confirm direct artifact/consumer readiness before enabling the provider.
     # Its intentionally blocked capabilities cannot be their own repair gate.
     artifact_recovery.confirmed(STATE_ROOT)
@@ -2490,15 +2498,17 @@ def verify_operating(policy: dict[str, Any]) -> Path:
         })
 
 
-def refresh_provider_health(policy: dict[str, Any]) -> dict[str, Any] | None:
-    if not model_management.enabled(policy):
-        return None
+def core_online(policy: dict[str, Any]) -> bool:
     try:
         value = json.loads((STATE_ROOT / "core-online.json").read_text())
-        if (value["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                or value["security_decision_digest"] != policy["security"]["decision_digest"]):
-            return None
+        return (value["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                and value["security_decision_digest"] == policy["security"]["decision_digest"])
     except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def refresh_provider_health(policy: dict[str, Any]) -> dict[str, Any] | None:
+    if not model_management.enabled(policy) or not core_online(policy):
         return None
     return model_management.refresh_health(operator_id=policy["platform_operation_provider"]["operator_id"],
         gateway_namespace="devint-governed-ai-gateway-" + operator(), run=run)
@@ -2546,7 +2556,7 @@ def main() -> int:
             "teardown": teardown,
             "verify-operating": verify_operating,
             "renew-session": renew_session,
-            "refresh-credentials": refresh_repository_credentials,
+            "refresh-credentials": lambda value: refresh_repository_credentials(value, scheduled=True),
             "refresh-observations": refresh_observations,
             "refresh-connections": refresh_connections,
             "install-integrity": install_integrity,
@@ -2560,7 +2570,7 @@ def main() -> int:
             require_activation_allowed(resolved)
             if args.policy.resolve() != POLICY_PATH.resolve():
                 raise RuntimeError("normal activation requires the canonical complete-runtime policy")
-            require_provider_tools(resolved)
+            require_provider_tools(resolved, defer_docker=model_management.enabled(resolved))
             write_composition_supervisor(resolved)
             run(["systemctl", "--user", "restart", composition_supervisor_unit(resolved)])
             result = status(policy, action="activate")

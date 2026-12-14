@@ -619,6 +619,10 @@ WantedBy=default.target
         (UNIT_ROOT / unit_name(role)).write_text(content, encoding="utf-8")
 
 
+def supervised(policy: dict[str, Any]) -> bool:
+    return "complete-console-runtime" in policy["proof_scope"]["includes"]
+
+
 def write_units(policy: dict[str, Any], env_path: Path) -> None:
     UNIT_ROOT.mkdir(parents=True, exist_ok=True)
     npm_path = shutil.which("npm")
@@ -631,10 +635,12 @@ def write_units(policy: dict[str, Any], env_path: Path) -> None:
     except frontend.FrontendArtifactError as exc:
         raise ActivationError(str(exc)) from None
     write_connection_units(policy)
+    # A disabled tunnel can still be pulled in by Wants at login. Only
+    # standalone activation owns both the frontend and the login connections.
+    wants = "" if supervised(policy) else f"Wants={unit_name('oos')} {unit_name('wgcf')}\n"
     console = f"""[Unit]
 Description=Governance Operations Console cross-domain dev-integration
-Wants={unit_name('oos')} {unit_name('wgcf')}
-After={unit_name('oos')} {unit_name('wgcf')}
+{wants}After={unit_name('oos')} {unit_name('wgcf')}
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
@@ -696,9 +702,13 @@ def frontend_runtime_status(policy: dict[str, Any]) -> dict[str, Any]:
         raise ActivationError(f"Console frontend artifact readback failed: {exc}") from None
 
 
-def enable_units() -> None:
+def enable_units(policy: dict[str, Any]) -> None:
     units = [unit_name("oos"), unit_name("wgcf"), unit_name("console")]
-    run(["systemctl", "--user", "enable", *units])
+    if supervised(policy):
+        run(["systemctl", "--user", "disable", *units[:2]])
+        run(["systemctl", "--user", "enable", unit_name("console")])
+    else:
+        run(["systemctl", "--user", "enable", *units])
     run(["systemctl", "--user", "reset-failed", *units], check=False)
     run(["systemctl", "--user", "restart", *units])
 
@@ -1124,7 +1134,7 @@ def activate(policy: dict[str, Any]) -> Path:
     issue_session_projection(policy)
     env_path = write_private_env(policy, read_oos_secret(policy), history_secret)
     write_units(policy, env_path)
-    enable_units()
+    enable_units(policy)
     activity = wait_for_activity(policy)
     catalog = repository_catalog_status(policy) if policy.get("catalog_proof") else None
     return receipt(

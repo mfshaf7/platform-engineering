@@ -217,6 +217,61 @@ class CompleteRuntimeTests(unittest.TestCase):
         self.assertEqual(commands.call_count, 4)
         sleep.assert_called_once()
 
+    def test_docker_integration_arrives_after_old_deadline_then_daemon_starts(self):
+        clock = [0]
+        def lookup(name, *, path):
+            self.assertEqual(path, runtime.provider_service_path())
+            return None if name == "docker" and clock[0] < 140 else "/controlled/" + name
+        def probe(command, **kwargs):
+            if command[0] == "/controlled/docker":
+                return runtime.subprocess.CompletedProcess(command, int(clock[0] < 150), "29", "")
+            return runtime.subprocess.CompletedProcess(command, 0, "ok", "")
+        def tick(seconds):
+            clock[0] += seconds
+        with (patch.object(runtime.shutil, "which", side_effect=lookup),
+              patch.object(runtime.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(runtime.time, "sleep", side_effect=tick),
+              patch.object(runtime.subprocess, "run", side_effect=probe)):
+            policy = runtime.validate_policy()
+            runtime.require_provider_tools(policy, defer_docker=True)
+            self.dependency_wait(policy)
+            runtime.require_provider_tools(policy)
+        self.assertEqual(clock[0], 150)
+
+    def test_missing_docker_cli_stays_bounded(self):
+        with (patch.object(runtime.shutil, "which", return_value=None),
+              patch.object(runtime.subprocess, "run") as probe):
+            with self.assertRaisesRegex(runtime.RuntimeError, "docker unavailable"):
+                self.dependency_wait(runtime.validate_policy(), timeout_seconds=0)
+            probe.assert_not_called()
+
+    def test_scheduled_renewal_cannot_race_supervisor_retry_or_disable_latched_recovery(self):
+        policy = self.accepted_policy()
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(runtime, "STATE_ROOT", Path(root)),
+              patch.object(runtime, "resolve_security_decision", return_value=(policy, {})),
+              patch.object(runtime, "require_materialized_policy"),
+              patch.object(runtime, "require_activation_allowed"),
+              patch.object(runtime.artifact_recovery, "journal", return_value={"state": "healthy"}) as journal,
+              patch.object(runtime.artifact_recovery, "maintenance", return_value=True) as maintenance,
+              patch.object(runtime, "receipt")):
+            marker = Path(root) / "core-online.json"
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            digest = policy["security"]["decision_digest"]
+            for value in (None, {}, {"boot_id":"old", "security_decision_digest":digest},
+                          {"boot_id":boot, "security_decision_digest":"old"}):
+                if value is not None:
+                    marker.write_text(json.dumps(value))
+                with self.assertRaises(runtime.LifecycleBusy):
+                    runtime.refresh_repository_credentials(policy, scheduled=True)
+            maintenance.assert_not_called()
+            marker.write_text(json.dumps({"boot_id":boot, "security_decision_digest":digest}))
+            runtime.refresh_repository_credentials(policy, scheduled=True)
+            marker.unlink()
+            journal.return_value = {"state": "operator-required"}
+            runtime.refresh_repository_credentials(policy, scheduled=True)
+            self.assertEqual(maintenance.call_count, 2)
+
     def test_dependency_failure_is_bounded_and_does_not_emit_raw_errors(self):
         with (patch.object(runtime.shutil, "which", side_effect=lambda name, **kw: "/controlled/" + name),
               patch.object(runtime.subprocess, "run", return_value=runtime.subprocess.CompletedProcess([], 1, "", "private diagnostic"))):
@@ -632,7 +687,7 @@ class CompleteRuntimeTests(unittest.TestCase):
             patch.object(runtime, "operating_proof_lock", side_effect=AssertionError("outer delegate must not hold the inner unit's lock")),
         ):
             self.assertEqual(runtime.main(), 0)
-            tools.assert_called_once_with(policy)
+            tools.assert_called_once_with(policy, defer_docker=False)
             install.assert_called_once_with(policy)
             commands.assert_called_once_with(["systemctl", "--user", "restart", "workspace-devint-accepted-idea-delivery-synthetic.service"])
 
@@ -1093,12 +1148,16 @@ class CompleteRuntimeTests(unittest.TestCase):
                 patch.object(runtime, "STATE_ROOT", root / "state"),
                 patch.object(runtime, "PRIVATE_ROOT", root / "state" / "private"),
                 patch.object(runtime, "UNIT_ROOT", root / "units"),
-                patch.object(runtime, "run"),
+                patch.object(runtime, "run") as commands,
                 patch.object(runtime.shutil, "which", return_value="/usr/bin/python3"),
             ):
                 runtime.write_provider_unit(policy, "10.42.0.1", "secret-value-with-at-least-thirty-two-bytes")
                 unit = (root / "units" / runtime.UNIT_NAME).read_text(encoding="utf-8")
                 env = root / "state" / "private" / "provider.env"
+            commands.assert_any_call(["systemctl", "--user", "disable", runtime.UNIT_NAME])
+            commands.assert_called_with(["systemctl", "--user", "start", runtime.UNIT_NAME])
+            self.assertNotIn("k3s.service", unit)
+            self.assertIn("Restart=on-failure", unit)
             self.assertIn(f"EnvironmentFile={env}", unit)
             self.assertIn(f"Environment=PATH={runtime.provider_service_path()}", unit)
             self.assertIn("Environment=VAULT_ADDR=http://127.0.0.1:32200", unit)

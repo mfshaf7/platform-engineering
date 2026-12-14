@@ -34,6 +34,26 @@ class Checkpoint(unittest.TestCase):
         self.assertTrue(set(range(53,60)) <= b.retain(rows, False))
         self.assertGreaterEqual(len(b.retain(rows, False)), 9)
 
+    def test_completion_and_rollback_have_distinct_slots(self):
+        rows = [dict(kind=kind, at=i, id=i) for i, kind in enumerate(
+            ["before-deploy", "after-deploy", "after-deploy"])]
+        self.assertEqual(b.retain(rows, True), {0, 2})
+        rows.append(dict(kind="before-deploy", at=3, id=3))
+        self.assertEqual(b.retain(rows, True), {2, 3})
+        self.assertEqual(b.retain(rows[:1], True), {0})
+        rows.extend(dict(kind="after-deploy", at=i, id=i) for i in range(4, 20))
+        self.assertTrue({3, 19} <= b.retain(rows, False))
+        self.assertEqual(b.retain(rows, True), {3, 19})
+
+    def test_hook_precedes_fallback_even_when_daily_due(self):
+        state = dict(times={}, deployment="old")
+        self.assertEqual(b.choose(100000, state, False, "new", True), "after-deploy")
+        self.assertTrue(b.wait_for_deploy_hook(state, "new", 100000))
+        self.assertTrue(b.wait_for_deploy_hook(state, "new", 100119))
+        self.assertFalse(b.wait_for_deploy_hook(state, "new", 100120))
+        self.assertTrue(b.wait_for_deploy_hook(state, "next", 100121))
+        self.assertFalse(b.wait_for_deploy_hook(state, "next", 100090))  # Clock rollback fails open to capture.
+
     def test_missing_never_propagates(self):
         state = {"history": {i:dict(id=i, mirror=i+9, kind="full", at=i) for i in range(3)}}
         with patch.object(b, "snapshots", return_value=[]), patch.object(b, "restic") as cmd:

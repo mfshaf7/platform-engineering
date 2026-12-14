@@ -404,6 +404,7 @@ def complete(c, pending, state, temp):
         state["times"]["data"] = pending["at"]
     if "deployment" in pending and pending["kind"] != "before-deploy":
         state["deployment"] = pending["deployment"]
+        state.pop("ready_deployment", None)
     state.pop("pending", None)
     save(STATE/"status.json", state)
     print("Verified both recovery stores", pending["kind"], original[:12], mirror[:12], flush=True)
@@ -453,11 +454,16 @@ def publish(c, state, temp, kind, remote, reason, transitions=()):
 def retain(rows, mirror):
     """Return verified IDs to retain, independently on each drive."""
     keep = set()
+    # A repeated completion must never consume the last rollback point.
+    for kind in ("before-deploy", "after-deploy"):
+        latest = max((r for r in rows if r["kind"] == kind), key=lambda r: r["at"], default=None)
+        if latest:
+            keep.add(latest["id"])
     for kinds, recent, daily, weekly in [
         ({"full"}, 2, 0 if mirror else 7, 0 if mirror else 4),
         ({"work", "merge", "before-merge"}, 2 if mirror else 96, 0 if mirror else 7, 0),
         ({"data"}, 2 if mirror else 24, 0 if mirror else 7, 0),
-        ({"before-deploy", "after-deploy"}, 2 if mirror else 12, 0 if mirror else 7, 0),
+        ({"before-deploy", "after-deploy"}, 0 if mirror else 12, 0 if mirror else 7, 0),
     ]:
         dates, weeks = set(), set()
         subset = sorted((r for r in rows if r["kind"] in kinds), key=lambda r: -r["at"])
@@ -505,10 +511,10 @@ def rotate(c, state):
 
 def choose(now, state, event, deployed, ready):
     last = state["times"]
-    if ready and now-last.get("full", 0) >= 86400:
-        return "full"
     if ready and deployed != state.get("deployment"):
         return "after-deploy"
+    if ready and now-last.get("full", 0) >= 86400:
+        return "full"
     if event:
         return "merge"
     if ready and now-last.get("data", 0) >= 3600:
@@ -516,6 +522,15 @@ def choose(now, state, event, deployed, ready):
     if now-last.get("work", 0) >= 900:
         return "work"
     return None
+
+
+def wait_for_deploy_hook(state, deployed, now):
+    """Give the normal completion hook first chance after readiness."""
+    pending = state.get("ready_deployment", {})
+    if pending.get("marker") != deployed:
+        state["ready_deployment"] = {"marker": deployed, "at": now}
+        return True
+    return 0 <= now - pending["at"] < 120
 
 
 def queued():
@@ -622,6 +637,10 @@ def tick(c, state, action):
             return
     if action == "tick" and deployed and state.get("deferred_activation"):
         mode = "after-deploy"
+    if action == "tick" and mode == "after-deploy" and wait_for_deploy_hook(state, deployed, now):
+        # Leave notices queued until a snapshot actually includes them.
+        save(STATE/"status.json", state)
+        return
     if mode:
         if mode in {"full", "after-deploy"} and action == "tick":
             try:

@@ -8,6 +8,8 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from http.client import IncompleteRead, RemoteDisconnected
+import socket
 import json
 import os
 from pathlib import Path
@@ -213,7 +215,8 @@ class ProviderHttpError(IdentityError):
 
 
 class ProviderClient:
-    def __init__(self, api_base_url: str, *, sandbox: bool = False, api_version: str = GITHUB_API_VERSION, request_timeout: float = 15) -> None:
+    def __init__(self, api_base_url: str, *, sandbox: bool = False, api_version: str = GITHUB_API_VERSION, request_timeout: float = 15,
+                 retry_reads: bool = False) -> None:
         normalized = api_base_url.rstrip("/")
         parsed = parse.urlparse(normalized)
         if sandbox:
@@ -226,6 +229,7 @@ class ProviderClient:
         self.api_version = api_version
         if isinstance(request_timeout, bool) or not isinstance(request_timeout, (int, float)) or not 0 < request_timeout <= 15:
             raise IdentityError("provider request timeout is outside its bounded limit")
+        self.retry_reads = retry_reads
         self.request_timeout = request_timeout
         self.api_base_url = normalized
         self.opener = request.build_opener(NoRedirect())
@@ -251,21 +255,42 @@ class ProviderClient:
                 "User-Agent": "platform-repository-provider-identity/1",
             },
         )
-        try:
-            with self.opener.open(req, timeout=self.request_timeout) as response:
-                raw = response.read(2_000_001)
-                if len(raw) > 2_000_000:
-                    raise IdentityError("provider response exceeded 2 MB")
-                if not raw:
-                    return None
-                return json.loads(raw)
-        except IdentityError:
-            raise
-        except error.HTTPError as exc:
-            retry_at = provider_retry_at(exc.code, exc.headers or {}, time.time())
-            raise ProviderHttpError(exc.code, retry_at=retry_at) from None
-        except (error.URLError, TimeoutError, json.JSONDecodeError):
-            raise IdentityError("provider request failed or returned invalid JSON") from None
+        # Only the workflow renewal caller opts in. Never retry a write or
+        # a provider decision, and never include a URL, response or key in errors.
+        operation = {"GET": "read", "POST": "creation", "DELETE": "revocation"}.get(method, "request")
+        retry = self.retry_reads and method == "GET"
+        remaining = self.request_timeout
+        deadline = time.monotonic() + remaining
+        while True:
+            try:
+                with self.opener.open(req, timeout=remaining) as response:
+                    raw = response.read(2_000_001)
+                    if len(raw) > 2_000_000:
+                        raise IdentityError("provider response exceeded 2 MB")
+                    if not raw:
+                        return None
+                    return json.loads(raw)
+            except error.HTTPError as exc:
+                retry_at = provider_retry_at(exc.code, exc.headers or {}, time.time())
+                raise ProviderHttpError(exc.code, retry_at=retry_at) from None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise IdentityError("provider returned invalid JSON") from None
+            except (error.URLError, OSError, IncompleteRead, RemoteDisconnected) as exc:
+                cause = getattr(exc, "reason", exc)
+                if isinstance(cause, TimeoutError):
+                    reason = "timeout"
+                elif (isinstance(cause, (ConnectionResetError, RemoteDisconnected, IncompleteRead))
+                      or isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN):
+                    reason = "interrupted"
+                else:
+                    reason = "unavailable"
+                if not retry or reason == "unavailable" or deadline - time.monotonic() <= 0.25:
+                    raise IdentityError(f"provider {operation} {reason}") from None
+                retry = False
+                time.sleep(0.25)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise IdentityError("provider read timeout") from None
 
     def installation(self, installation_id: int, app_jwt: str) -> dict[str, Any]:
         value = self.call("GET", f"/app/installations/{installation_id}", bearer=app_jwt)

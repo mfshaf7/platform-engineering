@@ -185,6 +185,7 @@ def validated_token(
     client = ProviderClient(
         args.provider_api_base_url or contract.api_base_url,
         sandbox=args.sandbox,
+        retry_reads=getattr(args, "retry_reads", False),
     )
     app_jwt = create_app_jwt(args.app_id, args.private_key_file)
     verify_app(client.authenticated_app(app_jwt), contract, args.app_id)

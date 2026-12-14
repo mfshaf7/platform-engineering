@@ -1629,6 +1629,37 @@ class WorkflowCredentialTests(unittest.TestCase):
                 issue.assert_not_called()
             self.assertEqual(len([args for args, _ in self.calls if "apply" in args]), 2)
 
+    def test_one_provider_proof_per_generation_and_fail_on_concurrent_change(self):
+        mod = runtime.workflow_credentials
+        with tempfile.TemporaryDirectory() as temp:
+            for minutes in (50, 5):
+                manager = self.manager(Path(temp), minutes=minutes)
+                with patch.object(mod.intake_identity, "validated_token", side_effect=self.issue) as mint:
+                    result = manager.renew()
+                self.assertEqual(mint.call_count, 5 if minutes == 5 else 0)
+                self.assertEqual(set(result["identities"]), set(mod.WORKFLOWS))
+                self.assertEqual(sum("exec" in args and "if(!true)" in args[-1] for args, _ in self.calls), 1)
+            manager = self.manager(Path(temp))
+            original = manager.probe
+            def during_check(bindings, **opts):
+                proof = original(bindings, **opts)
+                if opts.get("wait_projection"):
+                    self.secrets["prototype-landing"]["metadata"]["resourceVersion"] = "99"
+                return proof
+            with patch.object(manager, "probe", during_check), self.assertRaisesRegex(mod.CredentialError, "changed during"):
+                manager.renew()
+
+    def test_probe_diagnostics_never_forward_process_output(self):
+        mod = runtime.workflow_credentials
+        with tempfile.TemporaryDirectory() as temp:
+            manager = self.manager(Path(temp))
+            bindings = {slug: manager.binding(slug) for slug in mod.WORKFLOWS}
+            for output in ("private", '{"workflow":"group","stage":"github","reason":"private"}'):
+                manager.run = Mock(return_value=SimpleNamespace(returncode=1, stdout=output, stderr="private"))
+                with self.assertRaisesRegex(mod.CredentialError, "probe unavailable") as exc:
+                    manager.probe(bindings)
+                self.assertNotIn("private", str(exc.exception))
+
     def test_actual_generated_probe_checks_caller_consumption_and_readiness_authentication(self):
         module = runtime.workflow_credentials
         with tempfile.TemporaryDirectory() as temp:
@@ -1636,6 +1667,7 @@ class WorkflowCredentialTests(unittest.TestCase):
             bindings = {slug: manager.binding(slug) for slug in module.WORKFLOWS}
             caller_bad, issuer_stale, publication_stale, server_status = False, False, False, 404
             delayed_projection = False
+            fault = ""
             def execute(args, **kwargs):
                 program = args[-1]
                 marker = "const specs="
@@ -1660,10 +1692,26 @@ class WorkflowCredentialTests(unittest.TestCase):
                 shim += ("globalThis.fetch=async(url,options)=>url.startsWith('https://api.github.com/')?"
                     "{status:200,json:async()=>({total_count:1,repositories:[" + json.dumps(repositories)
                     + "[options.headers.Authorization.slice(7)]]})}:{status:" + str(server_status) + "};\n")
-                return runtime.subprocess.run([runtime.shutil.which("node"), "-e", shim + program], env=environment, text=True, capture_output=True)
+                return runtime.subprocess.run([runtime.shutil.which("node"), "-e", shim + fault + program], env=environment, text=True, capture_output=True)
             manager.run = execute
             result = manager.probe(bindings)
             self.assertTrue(all(result[slug]["readiness_authenticated"] for slug in module.READINESS_WORKFLOWS))
+            fault = ("const ok=fetch;let seen=0;globalThis.fetch=async(...args)=>{"
+                     "if(!seen++)throw Object.assign(Error('private'),{cause:{code:'ECONNRESET'}});return ok(...args)};")
+            self.assertEqual(manager.probe(bindings), result)
+            fault = ("let seen=0;globalThis.fetch=async()=>{if(++seen>2)throw Error('extra call');"
+                     "throw Object.assign(Error('private'),{cause:{code:'EAI_AGAIN'}})};")
+            with self.assertRaisesRegex(module.CredentialError, "proposal-target github interrupted"):
+                manager.probe(bindings)
+            for status in (403, 429, 503):
+                fault = ("let seen=0;globalThis.fetch=async()=>{if(seen++)throw Error('extra call');"
+                         "return {status:" + str(status) + "}};")
+                with self.assertRaisesRegex(module.CredentialError, f"github http-{status}"):
+                    manager.probe(bindings)
+            fault = "globalThis.fetch=async()=>({status:200,json:async()=>{throw SyntaxError('private')}});"
+            with self.assertRaisesRegex(module.CredentialError, "github invalid-json"):
+                manager.probe(bindings)
+            fault = ""
             delayed_projection = True
             self.assertEqual(manager.probe(bindings, wait_projection=True), result)
             delayed_projection = False

@@ -171,3 +171,14 @@ k3s kubectl -n openproject exec deploy/openproject-web -- \
 - [configure-delivery-art.md](configure-delivery-art.md)
 - [delivery-art-contract.md](../delivery-art-contract.md)
 - [operator-orchestration-service delivery operator surface](https://github.com/mfshaf7/operator-orchestration-service/blob/main/docs/operations/delivery-workflow-operator-surface.md)
+
+## Automatic checks
+
+The local Delivery loop can pass --fingerprint to the existing
+sync-delivery-art-views operation. A bounded read-only transaction within the
+web container hashes the project, work, board, query and lookup inputs. Only
+a digest leaves the container. The adapter includes the selected pod, PI
+input and synchronization code. The loop reuses a successful sync only after
+matching reads before and after it and an unchanged local result. Changes,
+unknown results, a new supervisor, or 30 minutes since full verification run
+the regular repair. An explicit manual synchronization always runs in full.

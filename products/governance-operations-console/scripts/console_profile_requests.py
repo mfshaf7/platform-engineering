@@ -95,7 +95,7 @@ def activation_environment(state_root):
             "GOVERNANCE_CONSOLE_MODEL_PROFILE_REQUEST_HISTORY_ROOT": str(history)}
 
 
-def bind_oos(policy, *, state_root, namespace, operator_id, run):
+def bind_oos(policy, *, state_root, namespace, operator_id, run, collect=None):
     if not enabled(policy):
         return
     if policy.get("security", {}).get("status") != "accepted":
@@ -142,6 +142,9 @@ def bind_oos(policy, *, state_root, namespace, operator_id, run):
     patch = {"spec": {"template": {"metadata": {"annotations": {"workspace-governance/model-profile-bindings": version}},
              "spec": {"containers": [{"name": "operator-orchestration-service",
                        "env": [{"name": key, "value": value} for key, value in settings.items()]}]}}}}
+    if collect is not None:
+        collect(patch)
+        return
     run(["k3s", "kubectl", "-n", namespace, "patch", "deployment", "operator-orchestration-service",
          "--type=strategic", "--patch-file=/dev/stdin"], input_value=json.dumps(patch))
     run(["k3s", "kubectl", "-n", namespace, "rollout", "status",

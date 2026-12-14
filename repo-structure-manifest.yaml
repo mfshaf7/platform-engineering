@@ -35,6 +35,7 @@ shared_paths:
       - dev_integration.py
       - dev_integration_auto_resume.py
       - dev_integration_compositions.py
+      - dev_integration_helm.py
       - dev_integration_preflight.py
       - runtime_artifact_integrity.py
       - test_runtime_artifact_integrity.py

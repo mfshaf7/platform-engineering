@@ -23,9 +23,32 @@ kubectl_cmd apply -f "${RENDERED_DIR}/postgresql.yaml"
 kubectl_cmd apply -f "${RENDERED_DIR}/network-boundaries.yaml"
 wait_for_postgresql
 
-upgrade_temporal_chart
+proof="$STATE_ROOT/temporal-release.sha256"
+verify_chart() {
+  python3 "$OWNER_REPO_ROOT/scripts/dev_integration_helm.py" "$1" \
+    --namespace "$NAMESPACE" --release "$RELEASE_NAME" --state "$proof" \
+    --chart "$CHART_ARCHIVE" --values "$RENDERED_DIR/temporal-values.yaml" \
+    --input "$PROFILE_ROOT/scripts/render_chart_addresses.py" --secret "$POSTGRESQL_SECRET"
+}
 
-wait_for_runtime_ready
+check_temporal() {
+  local health
+  health="$(kubectl_cmd -n "$NAMESPACE" exec deployment/temporal-admintools -- \
+    temporal operator cluster health)" || return 1
+  [[ "$health" =~ (^|[[:space:]])SERVING($|[[:space:]]) ]] || return 1
+  kubectl_cmd -n "$NAMESPACE" exec deployment/temporal-admintools -- \
+    temporal operator namespace describe --namespace "$TEMPORAL_WORKFLOW_NAMESPACE" >/dev/null
+}
+
+if verify_chart check && check_temporal; then
+  wait_for_runtime_ready
+else
+  rm -f "$proof"
+  upgrade_temporal_chart
+  wait_for_runtime_ready
+  check_temporal
+  verify_chart record || echo "Temporal will verify through Helm again on next startup." >&2
+fi
 write_status_file
 printf 'Temporal dev-integration runtime ready\n'
 printf 'Kubernetes namespace: %s\n' "${NAMESPACE}"

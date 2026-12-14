@@ -1518,3 +1518,26 @@ owners. Diagnostic collection is optional to readiness and reports its own
 freshness. The private safe journal retains up to 80 events per component for
 24 hours. A failed event query preserves previously admitted events and marks
 the source unavailable. For more detail use the component's owner runbook.
+
+## Repeated local startup
+
+Use the same complete-runtime activation command after a restart. The supervisor
+starts Temporal before the optional activity worker. It starts the two backend
+connections after their owners and keeps their individual failure recovery.
+Standalone cross-domain activation still enables its own connections at login.
+The credential timer waits behind startup. A busy lifecycle defers a scheduled
+renewal for one tick. An explicit forced refresh still reports a conflict.
+Verification reads the cluster target once per group and checks each profile,
+credential, mounted generation and provider independently. Health checks keep
+the same cadence and group only named workloads of one kind in one namespace.
+
+Temporal and OpenProject keep local release digests beside the profile state.
+Reuse requires the same inputs, deployed release and live objects, including
+workload readiness and bound storage. Temporal also checks cluster health and
+the workflow namespace. Uncertain or missing proof takes the install or upgrade
+path. Remove only the relevant temporal-release.sha256 or
+openproject-release.sha256 to force this on next activation. Upgrades use a
+512 MiB Go runtime memory target and two Go execution threads. This is a soft
+target. It does not cap the database, pods or WSL. Full integrity checks and
+rollback remain in force. The final Console API configuration is applied as
+one pod template after preparing the independent owner bindings.

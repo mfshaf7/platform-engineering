@@ -290,7 +290,7 @@ def patch_manifest(manifest, overlay):
     return yaml.safe_dump_all(docs, sort_keys=False)
 
 
-def bind_oos(policy, *, state_root, namespace, operator_id, run):
+def bind_oos(policy, *, state_root, namespace, operator_id, run, collect=None):
     if not enabled(policy):
         return
     token = (state_root / "private/model-management/management-token").read_text()
@@ -304,6 +304,9 @@ def bind_oos(policy, *, state_root, namespace, operator_id, run):
         "env": [{"name": key, "value": value} for key, value in env.items()],
         "volumeMounts": [{"name": "model-management-caller", "mountPath": "/run/model-management", "readOnly": True}]}],
         "volumes": [{"name": "model-management-caller", "secret": {"secretName": OOS_SECRET, "defaultMode": 0o444}}]}}}}
+    if collect is not None:
+        collect(patch)
+        return
     run(["k3s", "kubectl", "-n", namespace, "patch", "deployment", "operator-orchestration-service", "--type=strategic", "--patch-file=/dev/stdin"], input_value=json.dumps(patch))
     run(["k3s", "kubectl", "-n", namespace, "rollout", "status", "deployment/operator-orchestration-service", "--timeout=180s"])
 

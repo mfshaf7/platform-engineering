@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import dev_integration_helm as helm
 
 import yaml
 
@@ -136,6 +138,51 @@ def registry() -> dict:
 
 
 class RuntimeCompositionTests(unittest.TestCase):
+    def test_temporal_precedes_its_optional_consumer(self):
+        config = registry()
+        example = config["runtime_compositions"]["example"]
+        for name in ("temporal", "governance-control-fabric"):
+            example["profiles"][name] = {"required_lifecycle": "active"}
+            config["profiles"][name] = dict(config["profiles"]["root"])
+            example["dependencies"].append({"consumer_profile_id": "root", "provider_profile_id": name})
+        for enabled in ("true", "false"):
+            with patch.dict(os.environ, DEVINT_WGCF_TEMPORAL_WORKER_ENABLED=enabled):
+                _, order = COMPOSITIONS.resolve_runtime_composition(config, "example")
+                self.assertEqual(order.index("temporal") < order.index("governance-control-fabric"), enabled == "true")
+
+    def test_deployment_proof_rejects_drift_and_incomplete_rollouts(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "values"
+            path.write_text("key: yes")
+            args = SimpleNamespace(namespace="devint", release="test", chart=path,
+                                   values=path, input=[], secret=[])
+            meta = {"name": "api", "namespace": "devint", "uid": "a", "generation": 4}
+            resource = {"kind": "Deployment", "metadata": meta, "spec": {"replicas": 1},
+                        "status": {"readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1,
+                                   "replicas": 1, "observedGeneration": 4}}
+            release = {"manifest": yaml.safe_dump(resource), "namespace": args.namespace,
+                       "name": args.release, "config": {"key": True}, "info": {"status": "deployed"}}
+            def read():
+                with patch.object(helm, "observe", side_effect=[release, {"items": [resource]}]):
+                    return helm.snapshot(args)
+            proof = read()
+            meta["resourceVersion"] = "15"
+            self.assertEqual(proof, read())
+            meta["uid"] = "replaced"
+            self.assertNotEqual(proof, read())
+            resource["spec"]["replicas"] = 0
+            with self.assertRaises(ValueError):
+                read()
+            resource["spec"]["replicas"] = 1
+            resource["status"]["readyReplicas"] = 0
+            with self.assertRaises(ValueError):
+                read()
+            release["info"]["status"] = "failed"
+            with self.assertRaises(ValueError):
+                read()
+
+
     def composition(self) -> tuple[dict, list[str]]:
         return COMPOSITIONS.resolve_runtime_composition(registry(), "example")
 

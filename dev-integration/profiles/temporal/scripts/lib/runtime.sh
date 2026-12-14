@@ -106,7 +106,7 @@ ensure_chart() {
 }
 
 upgrade_temporal_chart() {
-  helm upgrade --install "${RELEASE_NAME}" "${CHART_ARCHIVE}" \
+  GOMEMLIMIT=512MiB GOMAXPROCS=2 helm upgrade --install "${RELEASE_NAME}" "${CHART_ARCHIVE}" \
     --namespace "${NAMESPACE}" \
     --values "${RENDERED_DIR}/temporal-values.yaml" \
     --post-renderer "${PROFILE_ROOT}/scripts/render_chart_addresses.py" \

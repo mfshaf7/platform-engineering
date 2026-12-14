@@ -1,11 +1,31 @@
 # Automatic Platform checkpoints
 
 This is an opt-in recovery procedure for the single-operator Windows and
-WSL installation. Start at `Backups/AUTOMATIC-STATUS.txt` on either drive.
-Compare the time of the last successful check with the current time.
-`05-Automatic` is a Restic repository. Never remove individual packs,
-locks, indexes or snapshots in Explorer. The manual checkpoint,
-portable envelope and historical images remain outside rotation.
+WSL installation. Open `START-HERE.html` in the recovery root on either
+drive. The page is local and self-contained. It shows the last check,
+most recent verified snapshots on that drive and source check time. A
+report older than five minutes shows a warning. Reopen it after a job.
+Check `System/Logs/AUTOMATIC-STATUS.txt` for both drives and any errors.
+If a drive is missing, its last report cannot update.
+
+Keep the recovery root together for an offline copy. Use `Backups/Manual`
+for dated checkpoints and `Backups/Recovery-Keys` for the encrypted recovery
+envelope. `Backups/Automatic` is a Restic repository. Never remove individual
+packs, locks, indexes or snapshots in Explorer. Manual checkpoints and
+`Archive` are outside rotation. Verify the static file list from the
+root with `sha256sum -c System/Checksums/SHA256SUMS`. Compare it with a
+trusted copy. The changing status, page and Restic repository have separate
+checks. See `Recovery-Tools/RESTORE.txt` for installation-specific steps.
+
+Older installations keep their original status location and store names
+until migrated. Pause the timer, let the active writer finish and exclude
+manual invocations with the existing lock before moving a store. Record
+the original config, move each entire repository on the same volume and
+update both paths in the private inventory without changing the repository
+identities. Create the folders above including System/Logs, update the
+manual key lookup and verify both drives. Keep the move list for rollback.
+Restore the old paths and inventory together if verification fails.
+After a successful move confirm the timer and a verified capture.
 
 ## What runs
 
@@ -50,12 +70,12 @@ verify the portable key envelope and record the password separately.
 The private state directory is
 `~/.local/state/platform-core-recovery/automatic` with mode 0700. Keep
 `config.json` and the existing archive passphrase file owner-only.
-Provision each empty Restic store once using the same archive password,
+Create the recovery folders described above on both drives. Provision each empty Restic store once using the same archive password,
 separate repository keys and shared chunker parameters. Use `restic init`
 on the primary and `init --from-repo PRIMARY --copy-chunker-params`
 on the mirror with both password-file options. Never initialize over an
 existing repository. Verify both repository config hashes against the
-trusted installation inventory. The full snapshot includes startup/config.json.
+trusted installation inventory. The full snapshot includes host/startup/config.json.
 It identifies the two absolute store paths in primary-first order, their
 config hashes, key path, Windows profile, distro, workspace, enrolled remote
 URLs, parked directory, runtime root, expected databases and namespace/claim
@@ -109,10 +129,10 @@ set -euo pipefail
 umask 077
 stage=$(mktemp -d "$PWD/restore.XXXXXXXX")
 export GPG_TTY=$(tty)
-gpg --no-symkey-cache --decrypt "$base/02-Recovery-keys/platform-core-portable-keys.json.gpg" |
+trap 'rm -f -- "$stage/pass"' EXIT
+gpg --no-symkey-cache --decrypt "$base/Recovery-Keys/platform-core-portable-keys.json.gpg" |
   jq -er '.archive_passphrase' >"$stage/pass"
-trap 'unlink "$stage/pass"' EXIT
-export RESTIC_PASSWORD_FILE="$stage/pass" RESTIC_REPOSITORY="$base/05-Automatic"
+export RESTIC_PASSWORD_FILE="$stage/pass" RESTIC_REPOSITORY="$base/Automatic"
 restic snapshots
 restic check --read-data
 restic restore "$id" --verify --target "$stage/saved"
@@ -126,7 +146,7 @@ Git diff and staged diff before use. Never execute recovered source on trust.
 Use the latest matching data snapshot and its data/inventory.json to restore
 each logical dump to an empty database and extract each file archive separately.
 Keep workers disconnected. Review permissions, roles, links and attachment
-counts. Follow [Vault recovery](vault-recovery.md) for host/vault.snap.
+counts. For host/vault.snap follow the [Vault recovery procedure](vault-recovery.md).
 Reconcile host paths and credentials instead of overlaying live state.
 
 To roll back automation stop and disable the user timer, wait for the service

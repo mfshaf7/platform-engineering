@@ -20,6 +20,48 @@ class Checkpoint(unittest.TestCase):
         state.start()
         self.addCleanup(state.stop)
 
+    def test_recovery_layout_and_report(self):
+        roots = [self.root/name for name in ("primary","mirror")]
+        repos = [p/"Backups/Automatic" for p in roots]
+        for root,repo in zip(roots, repos):
+            (root/"System/Logs").mkdir(parents=True)
+            repo.mkdir(parents=True)
+            (repo/"config").write_text(root.name)
+        config = dict(repos=list(map(str, repos)), identities=[b.sha(r/"config") for r in repos])
+        now = int(b.time.time())
+        state = dict(history={"one":dict(kind="full", at=now, id="primary-hash", mirror="mirror-hash")},
+                     times=dict(work=now, data=now, full=now), upstream="checked today")
+        b.status(config, state, "Last check succeeded")
+        for root in roots:
+            self.assertTrue((root/"System/Logs/AUTOMATIC-STATUS.txt").exists())
+            self.assertEqual(list((root/"Backups").iterdir()), [root/"Backups/Automatic"])
+            page = (root/"START-HERE.html").read_text()
+            self.assertIn(root.name+"-hash", page)
+            self.assertIn("Last check passed", page)
+            self.assertIn("Report out of date", page)
+            self.assertIn("Recovery-Tools/RESTORE.txt", page)
+        (repos[0]/"config").write_text("other")
+        b.status(config, state, "Deferred or failed  <sensitive>")
+        self.assertIn("Last check passed", (roots[0]/"START-HERE.html").read_text())
+        page = (roots[1]/"START-HERE.html").read_text()
+        self.assertNotIn("Last check passed", page)
+        self.assertNotIn("sensitive", page)
+        self.assertNotIn("primary-hash", page)
+        self.assertIn("Backup overdue", b.recovery_page(state, "Last check succeeded", 0, now+7201))
+        self.assertIn("Remote check pending", b.recovery_page(dict(state,upstream="offline"),
+                      "Last check succeeded", 0, now))
+        state["history"]["one"].pop("mirror")
+        self.assertIn("Awaiting backup", b.recovery_page(state, "Last check succeeded", 1, now))
+
+    def test_existing_layout_remains_usable(self):
+        store = self.root/"05-Automatic"
+        store.mkdir()
+        (store/"config").write_text("existing")
+        b.status(dict(repos=[str(store)],identities=[b.sha(store/"config")]),
+                 dict(history={},times={}), "Verification pending")
+        self.assertIn("pending", (self.root/"AUTOMATIC-STATUS.txt").read_text())
+        self.assertFalse((self.root/"START-HERE.html").exists())
+
     def test_schedule(self):
         state = {"times": {"work": 100, "data": 100, "full": 100}, "deployment": "a"}
         for seconds, expected in ((800, None), (900, "work"), (3600, "data"), (86400, "full")):

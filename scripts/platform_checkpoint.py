@@ -552,6 +552,95 @@ def notify(name, phase):
             save(path, dict(repo=name, old=old, new=new, ref=ref, phase=phase, at=int(time.time())))
 
 
+def recovery_page(state, result, num, now):
+    """Render from verified journal fields only. No external assets or local file reads in the browser."""
+    from html import escape
+    labels = {"work": "Work in progress", "merge": "Merge", "before-merge": "Before merge",
+              "data": "Hourly data", "full": "Daily backup", "before-deploy": "Before deployment",
+              "after-deploy": "After deployment"}
+    def stamp(at):
+        return dt.datetime.fromtimestamp(at).strftime("%d %b %Y · %H:%M:%S") if at else "Awaiting first check"
+
+    field = "mirror" if num else "id"
+    drive = "Mirror" if num else "Primary"
+    rows = sorted((item for item in state["history"].values() if item["kind"] in labels and item.get(field)),
+                  key=lambda item: -item["at"])
+    complete = {"full", "before-deploy", "after-deploy"}
+    def card(label, kinds):
+        latest = next((r for r in rows if r["kind"] in kinds), None)
+        if not latest:
+            return f"<section>{label}<h2>Awaiting backup</h2></section>"
+        identifier = escape(latest[field][:12])
+        return (f'<section>{label}<h2>{stamp(latest["at"])}</h2>'
+                f'{labels[latest["kind"]]} <code>{identifier}</code></section>')
+
+    cards = (card("Latest verified backup", set(labels)) +
+             card("Databases and files", complete | {"data"}) + card("Full recovery set", complete))
+    successful = result == "Last check succeeded" and not state.get("pending")
+    upstream = state.get("upstream", "").startswith("checked ")
+    due = (now - state["times"].get("work", 0) > 1800 or
+           now - state["times"].get("data", 0) > 7200 or now - state["times"].get("full", 0) > 90000)
+    healthy = successful and upstream and not due and any(r["kind"] in complete for r in rows)
+    note = ("Last check passed" if healthy else "Check the backup log")
+    if successful and not upstream:
+        note = "Remote check pending"
+    elif successful and due:
+        note = "Backup overdue"
+    return f"""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Platform recovery · {drive}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#f3f6fa;color:#132d45;font:16px/1.55 'Segoe UI',sans-serif}}
+main{{max-width:1120px;margin:auto;padding:5vh 4vw}}header{{background:#102f43;color:white;padding:30px;border-radius:18px}}
+header p{{color:#c9dde8;margin:6px 0}}h1{{font-size:clamp(1.8rem,4vw,2.6rem);line-height:1.15;margin:18px 0 10px}}
+strong{{background:#baf4da;color:#104b39;padding:5px 12px;border-radius:15px;display:inline-block;font-size:.9rem}}
+.warn{{background:#ffe3af;color:#6f3b02}}article,nav{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:14px;margin:20px 0}}
+section,a{{background:white;border:1px solid #d7e1ea;border-radius:13px;padding:18px;color:#465e73;font-size:.94rem}}
+h2{{color:#132d45;font-size:1.12rem;margin:6px 0 10px}}code{{display:block;color:#344d62;margin-top:4px}}
+a{{text-decoration:none;display:block}}a:hover,a:focus-visible{{border-color:#097573;box-shadow:0 2px 8px #15384d12}}
+b{{display:block;font-size:1rem;color:#006d69;margin-bottom:4px}}footer{{font-size:.9rem;color:#526779}}small{{letter-spacing:.1em}}
+</style>
+<main><header><small>PLATFORM CORE &nbsp; / &nbsp; {drive.upper()} COPY</small>
+<h1>Recovery overview</h1><strong id="health" class="warn">Check the report time</strong>
+<p>Report generated {stamp(now)} {escape(time.strftime('%Z'))}</p></header>
+<article>{cards}</article>
+<p>Last source check &nbsp; <bdi>{stamp(state["times"].get("work"))}</bdi> · {len(queued())} pending Git updates</p>
+<h2>Recovery and records</h2>
+<nav>
+<a href="Recovery-Tools/RESTORE.txt"><b>Restore a backup ↗</b>Choose a restore point and follow the recovery steps.</a>
+<a href="System/Logs/AUTOMATIC-STATUS.txt"><b>Backup log ↗</b>Check both drives and find snapshot IDs.</a>
+<a href="Backups/Manual/"><b>Manual backups ↗</b>Open dated checkpoints and verification results.</a>
+<a href="Archive/"><b>Previous backups ↗</b>Find earlier recovery files and incident records.</a>
+<a href="System/Checksums/SHA256SUMS"><b>File checksums ↗</b>Verify recovery tools and protected files.</a>
+<a href="System/Cleanup-History/"><b>Cleanup history ↗</b>Review removals and retention notes.</a>
+</nav>
+<footer>Times use the backup computer’s clock. Reopen this page for the latest report.
+Keep a separate offline copy and store the recovery password separately.
+Leave the files inside Backups/Automatic unchanged.</footer></main>
+<script>
+const badge=document.getElementById("health");
+function refresh(){{
+ const age=Date.now()/1000-{int(now)};
+ const stale=age>300||age< -60;
+ badge.textContent=stale?"Report out of date · check the backup log":"{note}";
+ badge.className=stale||{str(not healthy).lower()}?"warn":"";
+}}
+refresh(); setInterval(refresh,15000);
+</script></html>"""
+
+
+def write_report(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(text)
+            out.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def status(c, state, result):
     text = ["Platform recovery  |  " + time.strftime("%Y-%m-%d %H:%M:%S %Z"), result,
             "", "Last verified on both drives"]
@@ -564,16 +653,28 @@ def status(c, state, result):
              "Pending local Git updates  " + str(len(queued())),
              "Remote check  " + state.get("upstream", "waiting"),
              "Check the user service journal if this report stops updating."]
+    errors = []
     for num, repo in enumerate(c["repos"]):
         try:
             p = Path(repo)
             if sha(p/"config") != c["identities"][num]:
+                errors.append(num)
                 continue
-            tmp = p.parent/"AUTOMATIC-STATUS.tmp"
-            tmp.write_text("\n".join(text)+"\n")
-            tmp.replace(p.parent/"AUTOMATIC-STATUS.txt")
+            report = "\n".join(text)+"\n"
+            if p.parts[-2:] == ("Backups", "Automatic"):
+                root = p.parent.parent
+                logs = root/"System"/"Logs"
+                if logs.resolve() != logs or not logs.is_dir():
+                    errors.append(num)
+                    continue
+                write_report(logs/"AUTOMATIC-STATUS.txt", report)
+                write_report(root/"START-HERE.html", recovery_page(state, result, num, time.time()))
+            else:
+                write_report(p.parent/"AUTOMATIC-STATUS.txt", report)
         except OSError:
-            continue
+            errors.append(num)
+    if errors:
+        print("Unable to update recovery report on store(s)", errors, file=sys.stderr)
 
 
 def tick(c, state, action):
@@ -760,12 +861,12 @@ def main():
                       GOMEMLIMIT="256MiB", KUBECONFIG="/etc/rancher/k3s/k3s.yaml",
                       VAULT_ADDR="http://127.0.0.1:32200", GIT_OPTIONAL_LOCKS="0",
                       GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
-    c = read(STATE/"config.json")
-    key = Path(c["key"])
-    require(not key.is_symlink() and not (key.stat().st_mode & 0o077) and
-            key.stat().st_uid == os.getuid(), "insecure archive key")
     with (STATE/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        c = read(STATE/"config.json")
+        key = Path(c["key"])
+        require(not key.is_symlink() and not (key.stat().st_mode & 0o077) and
+                key.stat().st_uid == os.getuid(), "insecure archive key")
         state = read(STATE/"status.json") if (STATE/"status.json").exists() else dict(history={}, times={})
         try:
             tick(c, state, args.action)

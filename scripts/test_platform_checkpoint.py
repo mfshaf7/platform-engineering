@@ -31,8 +31,17 @@ class Checkpoint(unittest.TestCase):
         now = int(b.time.time())
         state = dict(history={"one":dict(kind="full", at=now, id="primary-hash", mirror="mirror-hash")},
                      times=dict(work=now, data=now, full=now), upstream="checked today")
+        (roots[0]/"Archive").mkdir()
+        b.status(config, state, "Last check succeeded")
+        self.assertIn('href="Archive/"', (roots[0]/"START-HERE.html").read_text())
+        mirror = (roots[1]/"START-HERE.html").read_text()
+        self.assertNotIn("Previous backups", mirror)
+        self.assertIn('href="Recovery-Tools/"', mirror)
+        (roots[0]/"Archive").rmdir()
         b.status(config, state, "Last check succeeded")
         for root in roots:
+            self.assertFalse((root/"Archive").exists())
+            self.assertNotIn('href="Archive/"', (root/"START-HERE.html").read_text())
             self.assertTrue((root/"System/Logs/AUTOMATIC-STATUS.txt").exists())
             self.assertEqual(list((root/"Backups").iterdir()), [root/"Backups/Automatic"])
             page = (root/"START-HERE.html").read_text()

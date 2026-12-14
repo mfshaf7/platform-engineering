@@ -552,7 +552,7 @@ def notify(name, phase):
             save(path, dict(repo=name, old=old, new=new, ref=ref, phase=phase, at=int(time.time())))
 
 
-def recovery_page(state, result, num, now):
+def recovery_page(state, result, num, now, *, has_archive=False):
     """Render from verified journal fields only. No external assets or local file reads in the browser."""
     from html import escape
     labels = {"work": "Work in progress", "merge": "Merge", "before-merge": "Before merge",
@@ -586,6 +586,11 @@ def recovery_page(state, result, num, now):
         note = "Remote check pending"
     elif successful and due:
         note = "Backup overdue"
+    additional_link = (
+        '<a href="Archive/"><b>Previous backups ↗</b>Find earlier recovery files and incident records.</a>'
+        if has_archive else
+        '<a href="Recovery-Tools/"><b>Recovery tools ↗</b>Open the restore scripts and recovery guides.</a>'
+    )
     return f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
@@ -611,7 +616,7 @@ b{{display:block;font-size:1rem;color:#006d69;margin-bottom:4px}}footer{{font-si
 <a href="Recovery-Tools/RESTORE.txt"><b>Restore a backup ↗</b>Choose a restore point and follow the recovery steps.</a>
 <a href="System/Logs/AUTOMATIC-STATUS.txt"><b>Backup log ↗</b>Check both drives and find snapshot IDs.</a>
 <a href="Backups/Manual/"><b>Manual backups ↗</b>Open dated checkpoints and verification results.</a>
-<a href="Archive/"><b>Previous backups ↗</b>Find earlier recovery files and incident records.</a>
+{additional_link}
 <a href="System/Checksums/SHA256SUMS"><b>File checksums ↗</b>Verify recovery tools and protected files.</a>
 <a href="System/Cleanup-History/"><b>Cleanup history ↗</b>Review removals and retention notes.</a>
 </nav>
@@ -668,7 +673,10 @@ def status(c, state, result):
                     errors.append(num)
                     continue
                 write_report(logs/"AUTOMATIC-STATUS.txt", report)
-                write_report(root/"START-HERE.html", recovery_page(state, result, num, time.time()))
+                archive = root/"Archive"
+                page = recovery_page(state, result, num, time.time(),
+                                     has_archive=not archive.is_symlink() and archive.is_dir())
+                write_report(root/"START-HERE.html", page)
             else:
                 write_report(p.parent/"AUTOMATIC-STATUS.txt", report)
         except OSError:

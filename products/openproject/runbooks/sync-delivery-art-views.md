@@ -35,6 +35,7 @@ So the supported delivery-art surface here is:
 - a basic-board `ART Execution Kanban`
 - a basic-board `PI Objectives` when PI versions exist
 - a basic-board `ART Risk Register`
+- a basic-board `Initiative Family Board`
 - project versions used as the declared SAFe Program Increment set
 - `Target PI` used as the writable work-item placement field for PI objective
   lanes and the planning read-model surfaces
@@ -73,10 +74,18 @@ The command:
   work package does not carry `Target PI`
 - refreshes the generated project overview content for the ART home
 - normalizes managed ART list custom-field storage to the current OpenProject
-  custom-option id form before rebuilding managed queries and boards
-- recreates the managed query set for PM² phase, execution status, PI
-  objectives, and ART risks
-- recreates the managed board set from those queries
+  custom-option id form before reconciling the views
+- updates generated boards and linked public lists together under a project
+  lock, keeping the same IDs for surviving boards, columns and lists
+- creates missing views without a temporary starter list. When the last PI is
+  removed, an existing PI board is left empty and its saved lists are retained
+
+A second sync with unchanged inputs should leave board, column and list IDs
+and timestamps unchanged. It should add no `Unnamed list` records. The sync
+does not clean up old lists or select unrelated lists by name. If it reports
+a duplicate board, an unrecognized column or an unexpected list, inspect the
+board and its linked lists in OpenProject before retrying. A failed view update
+rolls back the set of generated views. Earlier roadmap repairs are separate.
 
 ## Expected Outcome
 
@@ -87,6 +96,7 @@ The delivery project exposes these operator views:
 - `ART Execution Kanban`
 - `PI Objectives` when PI versions exist
 - `ART Risk Register`
+- `Initiative Family Board`
 
 Planning remains a supported read-model/report surface through:
 
@@ -96,11 +106,13 @@ Planning remains a supported read-model/report surface through:
 
 The managed query set also exists for:
 
+- `ART Dashboard / <summary>`
 - `PM² Phase / <phase>`
 - `PM² Phase / Retired`
 - `ART Execution / <status>`
 - `PI Objectives / <version> / <committed-or-stretch>`
 - `ART Risks / <roam-state>`
+- `Initiative Family / <family-key>`
 
 The managed execution board includes a dedicated `parked` lane so deferred open
 work stays visible in the OpenProject UI alongside the active execution flow.

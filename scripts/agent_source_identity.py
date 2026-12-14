@@ -249,18 +249,26 @@ def workspace_repository_inventory_path(args: argparse.Namespace) -> Path | None
     return next((candidate for candidate in candidates if candidate.is_file()), None)
 
 
-def read_current_workspace_inventory(contract: Contract, inventory_path: Path, args: argparse.Namespace) -> RepositoryInventorySnapshot:
+def is_workspace_inventory(contract: Contract, path: Path) -> bool:
+    return (path.name == "repos.yaml" and path.parent.name == "contracts"
+            and path.parent.parent.name == contract.repository_inventory_ref["repository"])
+
+
+def read_current_workspace_inventory(
+    contract: Contract, inventory_path: Path, args: argparse.Namespace, *, local_validation: bool = False,
+) -> RepositoryInventorySnapshot:
     """CLI maintenance's normal committed-data reader, independent of Console.
 
     The CLI chooses no schema/commit from caller JSON. It proves the canonical
     WG primary against its fixed provider and authenticated main, then reads all
     data and schemas from that exact reviewed Git authority. The runtime's
-    existing injected Platform record-reader mode is unchanged.
+    existing injected Platform record-reader mode is unchanged. Only the
+    offline definition check uses local_validation. It cannot issue credentials.
     """
     root = inventory_path.parent.parent
     owner = contract.repository_inventory_ref["repository"]
     expected = next((item for item in contract.repositories if item.full_name == f"{contract.account_login}/{owner}"), None)
-    if expected is None or inventory_path.name != "repos.yaml" or inventory_path.parent.name != "contracts" or root.name != owner:
+    if expected is None or not is_workspace_inventory(contract, inventory_path):
         raise IdentityError("current inventory must be the canonical Workspace Governance owner file")
     env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
@@ -294,18 +302,27 @@ def read_current_workspace_inventory(contract: Contract, inventory_path: Path, a
     if not REVISION_PATTERN.fullmatch(revision) or text("rev-parse", "refs/remotes/origin/main") != revision:
         raise IdentityError("fetch and fast-forward Workspace Governance to current canonical main before source issuance")
     git("merge-base", "--is-ancestor", contract.repository_inventory_ref["revision"], revision)
-    with repository_read_token(contract, expected, args) as (client, token):
-        if observe_public_repository_main(binding, client, token.token) != revision:
-            raise IdentityError("fetch and fast-forward Workspace Governance to current canonical main before source issuance")
+
+    def snapshot() -> RepositoryInventorySnapshot:
         inventory = git("show", f"{revision}:contracts/repos.yaml")
         intake = git("show", f"{revision}:contracts/intake-register.yaml")
         inventory_schema = json.loads(git("show", f"{revision}:contracts/schemas/repos.schema.json"))
         intake_schema = json.loads(git("show", f"{revision}:contracts/schemas/intake-register.schema.json"))
         if (text("rev-parse", "HEAD") != revision or text("status", "--porcelain", "--untracked-files=normal")
-            or observe_public_repository_main(binding, client, token.token) != revision):
+            or text("rev-parse", "refs/remotes/origin/main") != revision):
             raise IdentityError("canonical inventory changed during maintenance source admission; retry readback")
-    return RepositoryInventorySnapshot(inventory=inventory, intake=intake, inventory_schema=inventory_schema,
-        intake_schema=intake_schema, revision=revision, reviewed_revision=revision)
+        return RepositoryInventorySnapshot(inventory=inventory, intake=intake, inventory_schema=inventory_schema,
+            intake_schema=intake_schema, revision=revision, reviewed_revision=revision)
+
+    if local_validation:
+        return snapshot()
+    with repository_read_token(contract, expected, args) as (client, token):
+        if observe_public_repository_main(binding, client, token.token) != revision:
+            raise IdentityError("fetch and fast-forward Workspace Governance to current canonical main before source issuance")
+        current = snapshot()
+        if observe_public_repository_main(binding, client, token.token) != revision:
+            raise IdentityError("canonical inventory changed during maintenance source admission; retry readback")
+        return current
 
 
 def contract_from_record_snapshot(contract: Contract, snapshot: RepositoryInventorySnapshot | InstanceSourceSnapshot) -> Contract:
@@ -398,8 +415,7 @@ def load_operating_contract(
         if not getattr(args, "sandbox", False):
             raise IdentityError("Workspace repository inventory is required for Agent source issuance")
     else:
-        if (inventory_path.name == "repos.yaml" and inventory_path.parent.name == "contracts"
-            and inventory_path.parent.parent.name == contract.repository_inventory_ref["repository"]):
+        if is_workspace_inventory(contract, inventory_path):
             current = contract_from_record_snapshot(contract, read_current_workspace_inventory(contract, inventory_path, args))
             # Explicit engineering maintenance uses the same admitted owners
             # and selected installations as the native issuer. Commissioning
@@ -801,7 +817,12 @@ def command_validate(args: argparse.Namespace) -> int:
     contract = load_contract(args.contract)
     inventory_path = workspace_repository_inventory_path(args)
     if inventory_path is not None:
-        verify_workspace_repository_inventory(contract, inventory_path)
+        if is_workspace_inventory(contract, inventory_path):
+            snapshot = read_current_workspace_inventory(contract, inventory_path, args, local_validation=True)
+            contract_from_record_snapshot(contract, snapshot)
+            print(f"Local Workspace inventory valid at {snapshot.revision} (provider not contacted)")
+        else:
+            verify_workspace_repository_inventory(contract, inventory_path)
     print(f"Agent source identity contract valid: {contract.identity_id}")
     return 0
 

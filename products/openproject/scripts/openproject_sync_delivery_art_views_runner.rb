@@ -37,8 +37,6 @@ EXECUTION_BOARD_NAME = "ART Execution Kanban"
 PI_OBJECTIVES_BOARD_NAME = "PI Objectives"
 RISK_BOARD_NAME = "ART Risk Register"
 INITIATIVE_FAMILY_BOARD_NAME = "Initiative Family Board"
-LEGACY_PM2_BOARD_NAME = "PM² Initiative Register"
-LEGACY_PI_BOARD_NAME = "Program Increment Planning"
 INITIATIVE_FAMILY_FIELD_NAME = INITIATIVE_LINEAGE_CONTRACT
   .fetch("custom_fields")
   .fetch("initiative_family")
@@ -46,17 +44,6 @@ INITIATIVE_FAMILY_FIELD_NAME = INITIATIVE_LINEAGE_CONTRACT
 INITIATIVE_FAMILY_KEYS = INITIATIVE_LINEAGE_CONTRACT.fetch("families").map do |entry|
   entry.fetch("key")
 end.freeze
-
-MANAGED_QUERY_PREFIXES = [
-  "PM² Initiatives",
-  "ART Dashboard / ",
-  "PM² Phase / ",
-  "ART Execution / ",
-  "PI Planning / ",
-  "PI Objectives / ",
-  "ART Risks / ",
-  "Initiative Family / "
-].freeze
 
 def admin_user!
   User.admin.active.first || raise("No active OpenProject admin user is available for delivery-art view sync")
@@ -155,7 +142,7 @@ def ensure_versions!(project, names)
     version = project.versions.find_or_initialize_by(name: name)
     version.status = "open" if version.respond_to?(:status=)
     version.sharing = "none" if version.respond_to?(:sharing=) && version.sharing.blank?
-    version.save!
+    version.save! if version.changed?
     version
   end
 end
@@ -218,74 +205,115 @@ def reconcile_target_pi_versions!(project:, target_pi_field:, versions:)
   changes
 end
 
-def destroy_managed_views!(project)
-  Boards::Grid.where(
-    project: project,
-    name: [
-      ART_DASHBOARD_BOARD_NAME,
-      PM2_BOARD_NAME,
-      LEGACY_PM2_BOARD_NAME,
-      EXECUTION_BOARD_NAME,
-      LEGACY_PI_BOARD_NAME,
-      PI_OBJECTIVES_BOARD_NAME,
-      RISK_BOARD_NAME,
-      INITIATIVE_FAMILY_BOARD_NAME
-    ]
-  ).find_each(&:destroy!)
+# The standard board service inserts a starter query. Our columns already
+# supply their own queries, so use the same empty-board hook as OpenProject.
+class Boards::DeliveryBoardCreateService < Boards::BaseCreateService
+  private
 
-  Query.where(project: project)
-       .find_each do |query|
-         next unless MANAGED_QUERY_PREFIXES.any? { |prefix| query.name.start_with?(prefix) }
-
-         query.destroy!
-       end
+  def no_widgets_initially?
+    true
+  end
 end
 
-def create_query!(project:, name:, filters:)
-  result = Queries::CreateService.new(user: User.current).call(
-    project: project,
-    name: name,
-    public: true,
-    sort_criteria: [[:manual_sorting, "asc"], [:id, "asc"]],
-    filters: filters
-  )
+class DeliveryViews
+  SORT = [%w[manual_sorting asc], %w[id asc]].freeze
+  LANES = {
+    ART_DASHBOARD_BOARD_NAME => "ART Dashboard / ",
+    PM2_BOARD_NAME => "PM² Phase / ",
+    EXECUTION_BOARD_NAME => "ART Execution / ",
+    PI_OBJECTIVES_BOARD_NAME => "PI Objectives / ",
+    RISK_BOARD_NAME => "ART Risks / ",
+    INITIATIVE_FAMILY_BOARD_NAME => "Initiative Family / "
+  }.freeze
 
-  return result.result if result.success?
+  def initialize(project)
+    @project = project
+    @boards = {}
+    @queries = {}
+    @query_names = {}
+    # A matching name alone never grants ownership of a saved query.
+    Boards::Grid.where(project: project, name: LANES.keys).lock.each do |board|
+      raise "Ambiguous delivery board #{board.name}" if @boards.key?(board.name)
+      raise "Unexpected delivery board type" unless board.board_type == :free && board.user_id.nil?
 
-  raise "Failed to create query #{name.inspect}: #{result.errors.full_messages.join(', ')}"
-end
-
-def create_basic_board!(project:, name:, widgets:)
-  result = Boards::BasicBoardCreateService.new(user: User.current).call(
-    project: project,
-    name: name,
-    attribute: "basic"
-  )
-
-  raise "Failed to create board #{name.inspect}: #{result.errors.full_messages.join(', ')}" unless result.success?
-
-  board = result.result
-  board.options = { type: "free" }
-  board.row_count = 1
-  board.column_count = [widgets.length, 1].max
-  board.widgets.destroy_all
-
-  widgets.each_with_index do |widget, index|
-    board.widgets.build(
-      start_row: 1,
-      end_row: 2,
-      start_column: index + 1,
-      end_column: index + 2,
-      identifier: "work_package_query",
-      options: {
-        "queryId" => widget.fetch(:query).id,
-        "filters" => widget.fetch(:filters)
-      }
-    )
+      @boards[board.name] = board
+      linked = board.contained_queries.where(project: project, user: User.current, public: true).lock.index_by(&:id)
+      board.widgets.each do |widget|
+        query = linked[widget.options["queryId"]]
+        unless widget.identifier == "work_package_query" && query &&
+               query.name.start_with?(LANES.fetch(board.name)) && !@queries.key?(query.name)
+          raise "Unrecognized or duplicate column on #{board.name}. Review its saved list before syncing."
+        end
+        @queries[query.name] = query
+        @query_names[query.id] = query.name
+      end
+    end
   end
 
-  board.save!
-  board
+  def query!(name:, filters:)
+    query = @queries[name]
+    if query
+      return query if query.filters.map(&:to_hash) == filters && query.sort_criteria == SORT
+
+      result = Queries::UpdateService.new(user: User.current, model: query).call(
+        sort_criteria: SORT, filters: filters
+      )
+    else
+      result = Queries::CreateService.new(user: User.current).call(
+        project: @project, name: name, public: true, sort_criteria: SORT, filters: filters
+      )
+    end
+    raise "Failed to sync query #{name.inspect}: #{result.errors.full_messages.join(', ')}" unless result.success?
+
+    result.result
+  end
+
+  def board!(name:, widgets:)
+    board = @boards[name]
+    return if board.nil? && widgets.empty?
+
+    unless board
+      result = Boards::DeliveryBoardCreateService.new(user: User.current).call(
+        project: @project, name: name, attribute: "basic"
+      )
+      raise "Failed to create board #{name.inspect}: #{result.errors.full_messages.join(', ')}" unless result.success?
+
+      board = result.result
+    end
+
+    existing = board.widgets.index_by { |widget| widget.options.fetch("queryId") }
+    columns = widgets.map.with_index do |widget, index|
+      id = widget.fetch(:query).id
+      Grids::Widget.new(
+        id: existing[id]&.id,
+        start_row: 1, end_row: 2, start_column: index + 1, end_column: index + 2,
+        identifier: "work_package_query",
+        options: { "queryId" => id, "filters" => widget.fetch(:filters) }
+      )
+    end
+    removed = existing.keys - widgets.map { |widget| widget.fetch(:query).id }
+    removed.each do |id|
+      next if name == PI_OBJECTIVES_BOARD_NAME && @query_names.fetch(id).match?(%r{\API Objectives / .+ / (committed|stretch)\z})
+
+      raise "Unexpected extra column on #{name}. Review the board before syncing."
+    end
+
+    count = [columns.size, 1].max
+    unchanged = columns.all? do |column|
+      previous = existing[column.options.fetch("queryId")]
+      previous && previous.attributes.except("grid_id") == column.attributes.except("grid_id")
+    end
+    if board.row_count == 1 && board.column_count == count && removed.empty? && unchanged
+      return board
+    end
+
+    result = Grids::UpdateService.new(user: User.current, model: board).call(
+      row_count: 1, column_count: count, widgets: columns
+    )
+    raise "Failed to sync board #{name.inspect}: #{result.errors.full_messages.join(', ')}" unless result.success?
+
+    result.result
+  end
 end
 
 def execution_filters(status:, execution_types:)
@@ -418,129 +446,118 @@ version_projection_changes = reconcile_target_pi_versions!(
   versions: versions
 )
 
-destroy_managed_views!(project)
+# Serialize the generated views by project. Readers see the previous complete
+# set until all query, board and column updates commit together.
+result = project.with_lock do
+  views = DeliveryViews.new(project)
 
-active_initiative_statuses = Status.where(name: ACTIVE_INITIATIVE_STATUS_NAMES).index_by(&:name)
-missing_active_initiative_statuses = ACTIVE_INITIATIVE_STATUS_NAMES.reject { |name| active_initiative_statuses.key?(name) }
-raise "Missing active initiative statuses for ART dashboard: #{missing_active_initiative_statuses.join(', ')}" if missing_active_initiative_statuses.any?
+  active_initiative_statuses = Status.where(name: ACTIVE_INITIATIVE_STATUS_NAMES).index_by(&:name)
+  missing_active_initiative_statuses = ACTIVE_INITIATIVE_STATUS_NAMES.reject { |name| active_initiative_statuses.key?(name) }
+  raise "Missing active initiative statuses for ART dashboard: #{missing_active_initiative_statuses.join(', ')}" if missing_active_initiative_statuses.any?
 
-active_initiatives_filters = active_initiative_filters(
-  pm2_type: pm2_type!,
-  statuses: ACTIVE_INITIATIVE_STATUS_NAMES.map { |name| active_initiative_statuses.fetch(name) }
-)
-active_initiatives_query = create_query!(
-  project: project,
-  name: "ART Dashboard / active initiatives",
-  filters: active_initiatives_filters
-)
-
-committed_objectives_filters = committed_objective_filters(
-  pi_objective_type: pi_objective_type!,
-  pi_objective_type_field: pi_objective_type_field
-)
-committed_objectives_query = create_query!(
-  project: project,
-  name: "ART Dashboard / committed objectives",
-  filters: committed_objectives_filters
-)
-
-active_execution_filters = execution_filters(status: Status.find_by!(name: "in-progress"), execution_types: execution_types!)
-active_execution_query = create_query!(
-  project: project,
-  name: "ART Dashboard / active execution",
-  filters: active_execution_filters
-)
-
-blocked_execution_filters = execution_filters(status: Status.find_by!(name: "blocked"), execution_types: execution_types!)
-blocked_execution_query = create_query!(
-  project: project,
-  name: "ART Dashboard / blocked execution",
-  filters: blocked_execution_filters
-)
-
-owned_risks_filters = risk_filters_by_roam(risk_type: risk_type!, roam_field: roam_field, roam_state: "Owned")
-owned_risks_query = create_query!(
-  project: project,
-  name: "ART Dashboard / owned risks",
-  filters: owned_risks_filters
-)
-
-parked_work_filters = execution_filters(status: Status.find_by!(name: "parked"), execution_types: execution_types!)
-parked_work_query = create_query!(
-  project: project,
-  name: "ART Dashboard / parked work",
-  filters: parked_work_filters
-)
-
-dashboard_board = create_basic_board!(
-  project: project,
-  name: ART_DASHBOARD_BOARD_NAME,
-  widgets: [
-    { query: active_initiatives_query, filters: active_initiatives_filters },
-    { query: committed_objectives_query, filters: committed_objectives_filters },
-    { query: active_execution_query, filters: active_execution_filters },
-    { query: blocked_execution_query, filters: blocked_execution_filters },
-    { query: owned_risks_query, filters: owned_risks_filters },
-    { query: parked_work_query, filters: parked_work_filters }
-  ]
-)
-
-pm2_queries = []
-retired_initiative_status = Status.find_by!(name: RETIRED_STATUS_NAME)
-pm2_board = create_basic_board!(
-  project: project,
-  name: PM2_BOARD_NAME,
-  widgets: [
-    *PM2_PHASES.map do |phase_name|
-      filters = pm2_phase_filters(pm2_type: pm2_type!, pm2_phase_field: pm2_phase_field, phase_name: phase_name)
-      query = create_query!(
-        project: project,
-        name: "PM² Phase / #{phase_name}",
-        filters: filters
-      )
-      pm2_queries << query
-      { query: query, filters: filters }
-    end,
-    begin
-      filters = retired_initiative_filters(
-        pm2_type: pm2_type!,
-        retired_status: retired_initiative_status
-      )
-      query = create_query!(
-        project: project,
-        name: "PM² Phase / Retired",
-        filters: filters
-      )
-      pm2_queries << query
-      { query: query, filters: filters }
-    end
-  ]
-)
-
-execution_types = execution_types!
-execution_statuses = execution_statuses!
-pi_objective_type = pi_objective_type!
-risk_type = risk_type!
-execution_widgets = execution_statuses.map do |status|
-  filters = execution_filters(status: status, execution_types: execution_types)
-  query = create_query!(
-    project: project,
-    name: "ART Execution / #{status.name}",
-    filters: filters
+  active_initiatives_filters = active_initiative_filters(
+    pm2_type: pm2_type!,
+    statuses: ACTIVE_INITIATIVE_STATUS_NAMES.map { |name| active_initiative_statuses.fetch(name) }
+  )
+  active_initiatives_query = views.query!(
+    name: "ART Dashboard / active initiatives",
+    filters: active_initiatives_filters
   )
 
-  { query: query, filters: filters }
-end
+  committed_objectives_filters = committed_objective_filters(
+    pi_objective_type: pi_objective_type!,
+    pi_objective_type_field: pi_objective_type_field
+  )
+  committed_objectives_query = views.query!(
+    name: "ART Dashboard / committed objectives",
+    filters: committed_objectives_filters
+  )
 
-execution_board = create_basic_board!(
-  project: project,
-  name: EXECUTION_BOARD_NAME,
-  widgets: execution_widgets
-)
+  active_execution_filters = execution_filters(status: Status.find_by!(name: "in-progress"), execution_types: execution_types!)
+  active_execution_query = views.query!(
+    name: "ART Dashboard / active execution",
+    filters: active_execution_filters
+  )
 
-pi_objective_board = nil
-pi_objective_queries = []
-if pi_versions.any?
+  blocked_execution_filters = execution_filters(status: Status.find_by!(name: "blocked"), execution_types: execution_types!)
+  blocked_execution_query = views.query!(
+    name: "ART Dashboard / blocked execution",
+    filters: blocked_execution_filters
+  )
+
+  owned_risks_filters = risk_filters_by_roam(risk_type: risk_type!, roam_field: roam_field, roam_state: "Owned")
+  owned_risks_query = views.query!(
+    name: "ART Dashboard / owned risks",
+    filters: owned_risks_filters
+  )
+
+  parked_work_filters = execution_filters(status: Status.find_by!(name: "parked"), execution_types: execution_types!)
+  parked_work_query = views.query!(
+    name: "ART Dashboard / parked work",
+    filters: parked_work_filters
+  )
+
+  dashboard_board = views.board!(
+    name: ART_DASHBOARD_BOARD_NAME,
+    widgets: [
+      { query: active_initiatives_query, filters: active_initiatives_filters },
+      { query: committed_objectives_query, filters: committed_objectives_filters },
+      { query: active_execution_query, filters: active_execution_filters },
+      { query: blocked_execution_query, filters: blocked_execution_filters },
+      { query: owned_risks_query, filters: owned_risks_filters },
+      { query: parked_work_query, filters: parked_work_filters }
+    ]
+  )
+
+  pm2_queries = []
+  retired_initiative_status = Status.find_by!(name: RETIRED_STATUS_NAME)
+  pm2_board = views.board!(
+    name: PM2_BOARD_NAME,
+    widgets: [
+      *PM2_PHASES.map do |phase_name|
+        filters = pm2_phase_filters(pm2_type: pm2_type!, pm2_phase_field: pm2_phase_field, phase_name: phase_name)
+        query = views.query!(
+          name: "PM² Phase / #{phase_name}",
+          filters: filters
+        )
+        pm2_queries << query
+        { query: query, filters: filters }
+      end,
+      begin
+        filters = retired_initiative_filters(
+          pm2_type: pm2_type!,
+          retired_status: retired_initiative_status
+        )
+        query = views.query!(
+          name: "PM² Phase / Retired",
+          filters: filters
+        )
+        pm2_queries << query
+        { query: query, filters: filters }
+      end
+    ]
+  )
+
+  execution_types = execution_types!
+  execution_statuses = execution_statuses!
+  pi_objective_type = pi_objective_type!
+  risk_type = risk_type!
+  execution_widgets = execution_statuses.map do |status|
+    filters = execution_filters(status: status, execution_types: execution_types)
+    query = views.query!(
+      name: "ART Execution / #{status.name}",
+      filters: filters
+    )
+
+    { query: query, filters: filters }
+  end
+
+  execution_board = views.board!(
+    name: EXECUTION_BOARD_NAME,
+    widgets: execution_widgets
+  )
+
+  pi_objective_queries = []
   pi_objective_widgets = pi_versions.flat_map do |version|
     PI_OBJECTIVE_COMMITMENT_TYPES.map do |commitment_type|
       filters = pi_objective_filters(
@@ -550,8 +567,7 @@ if pi_versions.any?
         pi_objective_type_field: pi_objective_type_field,
         commitment_type: commitment_type
       )
-      query = create_query!(
-        project: project,
+      query = views.query!(
         name: "PI Objectives / #{version.name} / #{commitment_type.downcase}",
         filters: filters
       )
@@ -560,117 +576,112 @@ if pi_versions.any?
     end
   end
 
-  pi_objective_board = create_basic_board!(
-    project: project,
+  pi_objective_board = views.board!(
     name: PI_OBJECTIVES_BOARD_NAME,
     widgets: pi_objective_widgets
   )
-end
 
-risk_queries = []
-risk_widgets = ROAM_STATES.map do |roam_state|
-  filters = risk_filters_by_roam(risk_type: risk_type, roam_field: roam_field, roam_state: roam_state)
-  query = create_query!(
-    project: project,
-    name: "ART Risks / #{roam_state}",
-    filters: filters
-  )
-  risk_queries << query
-  { query: query, filters: filters }
-end
-
-risk_board = create_basic_board!(
-  project: project,
-  name: RISK_BOARD_NAME,
-  widgets: risk_widgets
-)
-
-initiative_family_queries = []
-initiative_family_board = create_basic_board!(
-  project: project,
-  name: INITIATIVE_FAMILY_BOARD_NAME,
-  widgets: INITIATIVE_FAMILY_KEYS.map do |family_key|
-    filters = initiative_family_filters(
-      pm2_type: pm2_type!,
-      initiative_family_field: initiative_family_field,
-      family_key: family_key
-    )
-    query = create_query!(
-      project: project,
-      name: "Initiative Family / #{family_key}",
+  risk_queries = []
+  risk_widgets = ROAM_STATES.map do |roam_state|
+    filters = risk_filters_by_roam(risk_type: risk_type, roam_field: roam_field, roam_state: roam_state)
+    query = views.query!(
+      name: "ART Risks / #{roam_state}",
       filters: filters
     )
-    initiative_family_queries << query
+    risk_queries << query
     { query: query, filters: filters }
   end
-)
 
-project.reload
+  risk_board = views.board!(
+    name: RISK_BOARD_NAME,
+    widgets: risk_widgets
+  )
 
-result = {
-  project: {
-    id: project.id,
-    identifier: project.identifier,
-    name: project.name,
-    enabled_modules: project.enabled_module_names
-  },
-  versions: versions.map do |version|
-    {
-      id: version.id,
-      name: version.name,
-      status: version.respond_to?(:status) ? version.status : nil
-    }
-  end,
-  boards: [
-    dashboard_board,
-    pm2_board,
-    execution_board,
-    pi_objective_board,
-    risk_board,
-    initiative_family_board
-  ].compact.map do |board|
-    {
-      id: board.id,
-      name: board.name,
-      type: board.options.with_indifferent_access[:type],
-      widget_count: board.widgets.count
-    }
-  end,
-  queries: [
-    active_initiatives_query,
-    committed_objectives_query,
-    active_execution_query,
-    blocked_execution_query,
-    owned_risks_query,
-    parked_work_query,
-    *pm2_queries,
-    *execution_widgets.map { |widget| widget[:query] },
-    *pi_objective_queries,
-    *risk_queries,
-    *initiative_family_queries
-  ].map do |query|
-    {
-     id: query.id,
-     name: query.name
-    }
-  end,
-  normalized_list_custom_values: {
-    count: normalized_list_custom_values.length,
-    fields: normalized_list_custom_values.group_by { |entry| entry.fetch(:field_name) }.transform_values(&:length).sort.to_h
-  },
-  version_projection: {
-    count: version_projection_changes.length,
-    by_target_pi: version_projection_changes.group_by { |entry| entry.fetch(:target_pi) || "_none_" }.transform_values(&:length).sort.to_h,
-    sample: version_projection_changes.first(20)
-  },
-  notes: if versions.empty?
-           [
-             "No PI versions exist yet; PI objective lanes will appear after PI names are supplied or delivery records carry Target PI values. Team-and-iteration planning remains a read-model surface, not a managed board."
-           ]
-         else
-           []
-         end
-}
+  initiative_family_queries = []
+  initiative_family_board = views.board!(
+    name: INITIATIVE_FAMILY_BOARD_NAME,
+    widgets: INITIATIVE_FAMILY_KEYS.map do |family_key|
+      filters = initiative_family_filters(
+        pm2_type: pm2_type!,
+        initiative_family_field: initiative_family_field,
+        family_key: family_key
+      )
+      query = views.query!(
+        name: "Initiative Family / #{family_key}",
+        filters: filters
+      )
+      initiative_family_queries << query
+      { query: query, filters: filters }
+    end
+  )
+
+  project.reload
+
+  {
+    project: {
+      id: project.id,
+      identifier: project.identifier,
+      name: project.name,
+      enabled_modules: project.enabled_module_names
+    },
+    versions: versions.map do |version|
+      {
+        id: version.id,
+        name: version.name,
+        status: version.respond_to?(:status) ? version.status : nil
+      }
+    end,
+    boards: [
+      dashboard_board,
+      pm2_board,
+      execution_board,
+      pi_objective_board,
+      risk_board,
+      initiative_family_board
+    ].compact.map do |board|
+      {
+        id: board.id,
+        name: board.name,
+        type: board.options.with_indifferent_access[:type],
+        widget_count: board.widgets.count
+      }
+    end,
+    queries: [
+      active_initiatives_query,
+      committed_objectives_query,
+      active_execution_query,
+      blocked_execution_query,
+      owned_risks_query,
+      parked_work_query,
+      *pm2_queries,
+      *execution_widgets.map { |widget| widget[:query] },
+      *pi_objective_queries,
+      *risk_queries,
+      *initiative_family_queries
+    ].map do |query|
+      {
+        id: query.id,
+        name: query.name
+      }
+    end,
+    normalized_list_custom_values: {
+      count: normalized_list_custom_values.length,
+      fields: normalized_list_custom_values.group_by { |entry| entry.fetch(:field_name) }.transform_values(&:length).sort.to_h
+    },
+    version_projection: {
+      count: version_projection_changes.length,
+      by_target_pi: version_projection_changes.group_by { |entry| entry.fetch(:target_pi) || "_none_" }.transform_values(&:length).sort.to_h,
+      sample: version_projection_changes.first(20)
+    },
+    notes: if versions.empty?
+             [
+               "No PI versions exist yet; PI objective lanes will appear after PI names are supplied or delivery records carry Target PI values. Team-and-iteration planning remains a read-model surface, not a managed board."
+             ]
+           else
+             []
+           end
+  }
+end
 
 puts RESULT_BEGIN
 puts JSON.pretty_generate(result)

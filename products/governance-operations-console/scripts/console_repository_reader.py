@@ -151,7 +151,7 @@ class Reader:
         encoded = base64.b64encode(bundle.encode()).decode()
         if secret["data"].get(BUNDLE_KEY) != encoded:
             self.run(["k3s", "kubectl", "-n", target.namespace, "patch", "secret", SECRET,
-                "--type=merge", "--patch-file", "-"], input_value=json.dumps({
+                "--type=merge", "--patch-file", "/dev/stdin"], input_value=json.dumps({
                     "metadata": {"resourceVersion": secret["metadata"]["resourceVersion"]},
                     "data": {BUNDLE_KEY: encoded}}))
         if value["outcome"] == "prepared":

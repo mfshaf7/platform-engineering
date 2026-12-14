@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import argparse
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -13,7 +12,6 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -21,13 +19,8 @@ from unittest import mock
 
 import yaml
 
-
-SCRIPT = Path(__file__).with_name("agent_source_identity.py")
-SPEC = importlib.util.spec_from_file_location("agent_source_identity", SCRIPT)
-module = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader
-sys.modules[SPEC.name] = module
-SPEC.loader.exec_module(module)
+# Share the same identity module with the source-intent sandbox.
+import agent_source_identity as module
 
 
 REPOSITORY_IDS = {
@@ -94,6 +87,27 @@ class CurrentWorkspaceInventoryTests(unittest.TestCase):
         head = self.git("rev-parse", "HEAD")
         self.git("update-ref", "refs/remotes/origin/main", head)
         return head
+
+    def test_offline_validation_tracks_promotion_and_rejects_dirty_or_invalid_inventory(self):
+        self.promote()
+        with mock.patch.object(module, "load_contract", return_value=self.contract), mock.patch.object(
+            module, "repository_read_token", side_effect=AssertionError("validation cannot request credentials")):
+            self.assertEqual(module.command_validate(self.args), 0)
+            del self.records["repos"]["sample-app"]["record"]["lineage"]
+            self.inventory.write_text(yaml.safe_dump(self.records))
+            with self.assertRaisesRegex(module.IdentityError, "clean canonical main"):
+                module.command_validate(self.args)
+            self.git("commit", "-am", "invalid promotion")
+            self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
+            with self.assertRaisesRegex(module.IdentityError, "canonical promotion lineage"):
+                module.command_validate(self.args)
+
+    def test_explicit_legacy_copy_still_requires_exact_digest(self):
+        copy = self.root.parent / "backup.yaml"
+        copy.write_bytes(self.inventory.read_bytes())
+        self.args.workspace_repo_inventory = copy
+        with self.assertRaisesRegex(module.IdentityError, "digest"):
+            module.command_validate(self.args)
 
     def test_normal_cli_reuses_record_mode_after_native_promotion_without_definition_repin(self):
         head = self.promote()
@@ -292,6 +306,11 @@ class AgentSourceIdentityTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def setUp(self) -> None:
+        # The sandbox provider implements the original fixed repository set.
+        # Canonical checkout admission has its own Git-backed tests above.
+        inventory = mock.patch.object(module, "workspace_repository_inventory_path", return_value=None)
+        inventory.start()
+        self.addCleanup(inventory.stop)
         self.work = Path(tempfile.mkdtemp(prefix="case-", dir=self.root))
         self.runtime = self.work / "runtime"
         self.state = ProviderState()

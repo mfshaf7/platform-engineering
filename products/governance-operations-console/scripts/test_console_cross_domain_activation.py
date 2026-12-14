@@ -187,6 +187,22 @@ class CrossDomainActivationTests(unittest.TestCase):
                     side_effect=lambda command: f"/tools/{command}",
                 ),
             ):
+                managed = {**self.policy, "proof_scope": {"includes": ["complete-console-runtime"]}}
+                activation.write_units(managed, env_file)
+                frontend = (units / activation.unit_name("console")).read_text()
+                self.assertNotIn("Wants=", frontend)
+                self.assertNotIn("Requires=", frontend)
+                self.assertIn("After=governance-console-cross-domain-oos.service", frontend)
+                tunnels = [activation.unit_name(role) for role in ("oos", "wgcf")]
+                console = activation.unit_name("console")
+                with patch.object(activation, "run") as command:
+                    activation.enable_units(managed)
+                    command.assert_any_call(["systemctl", "--user", "disable", *tunnels])
+                    command.assert_any_call(["systemctl", "--user", "enable", console])
+                    command.assert_any_call(["systemctl", "--user", "restart", *tunnels, console])
+                    command.reset_mock()
+                    activation.enable_units(self.policy)
+                    command.assert_any_call(["systemctl", "--user", "enable", *tunnels, console])
                 activation.write_units(self.policy, env_file)
             console_unit = (units / activation.unit_name("console")).read_text(encoding="utf-8")
             self.assertIn(f"EnvironmentFile={env_file}", console_unit)

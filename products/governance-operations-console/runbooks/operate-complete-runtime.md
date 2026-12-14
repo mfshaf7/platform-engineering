@@ -975,11 +975,12 @@ pre-login or hardware-fault availability guarantee. The Windows bootstrap must
 start the selected WSL distro, Docker Desktop must be running, and user-systemd
 must be available for the configured operator.
 
-Accepted activation waits up to120seconds for read-only Docker daemon and
-Kubernetes API readiness before creating credentials, pulling runtime artifacts
-or changing workloads. Each probe is bounded. Missing tools, unavailable
-Security/source acceptance and exhausted dependency readiness remain explicit
-failures; no identity or readiness bypass is introduced.
+The supervisor allows up to five minutes for the Docker Desktop command to
+appear on the controlled service path, the daemon to respond and the Kubernetes
+API to report ready. It repeats bounded read-only probes and continues on the
+first successful round. Missing prerequisites at the deadline fail the attempt
+before credential delivery or workload changes. The same source and Security
+checks apply throughout.
 
 When a profile fails during startup, compensating teardown preserves the
 composition recovery registration. The controller finishes its failure/degraded
@@ -1521,12 +1522,20 @@ the source unavailable. For more detail use the component's owner runbook.
 
 ## Repeated local startup
 
-Use the same complete-runtime activation command after a restart. The supervisor
-starts Temporal before the optional activity worker. It starts the two backend
-connections after their owners and keeps their individual failure recovery.
-Standalone cross-domain activation still enables its own connections at login.
-The credential timer waits behind startup. A busy lifecycle defers a scheduled
-renewal for one tick. An explicit forced refresh still reports a conflict.
+The operator-login supervisor owns automatic startup. The frontend can show
+progress independently. It has no login dependency that starts the backend
+connections. The supervisor checks the private network address before starting
+the Platform provider, starts Temporal before the optional activity worker and
+starts the two connections after their backends. All three retain on-failure
+recovery. Standalone cross-domain activation still enables its own connections.
+
+A scheduled credential renewal waits for a successful core check from this
+boot and the accepted Security decision. A busy lifecycle or a gap between
+startup attempts defers renewal to the next tick. A latched recovery still
+receives its dedicated recheck. An explicit forced refresh still reports a
+conflict. Check startup and renewal separately with the service journal and
+current activation receipt. A visible frontend alone does not prove readiness.
+
 Verification reads the cluster target once per group and checks each profile,
 credential, mounted generation and provider independently. Health checks keep
 the same cadence and group only named workloads of one kind in one namespace.
@@ -1541,3 +1550,71 @@ openproject-release.sha256 to force this on next activation. Upgrades use a
 target. It does not cap the database, pods or WSL. Full integrity checks and
 rollback remain in force. The final Console API configuration is applied as
 one pod template after preparing the independent owner bindings.
+
+### Login dependencies and timing
+
+The diagram covers automatic login on the local workstation. Arrows show
+startup order. The frontend can display progress before the backend is ready.
+
+```mermaid
+flowchart TD
+    W[Windows login] --> B[Host bootstrap and WSL]
+    W --> D[Docker Desktop integration]
+    B --> K[Kubernetes API]
+    B --> F[Frontend shows progress]
+    B --> S[Operator login supervisor]
+    S --> A[Check reviewed sources and acquire lifecycle lock]
+    A --> G{Docker command, daemon and API ready?}
+    D --> G
+    K --> G
+    G -->|Wait up to 5 minutes| G
+    G -->|Deadline| R[Attempt failed. Retry under service limits]
+    R --> S
+    G -->|Ready| I[Verify immutable runtime images]
+    I -->|Pass or verified recovery| P[Prepare model and workflow runtime]
+    I -->|Unresolved| X[Retain evidence and apply recovery policy]
+    P --> H[Check private gateway and start Platform provider]
+    H --> C[Context gateway]
+    C --> T[Temporal workflow engine]
+    T --> V[Governance control fabric]
+    V --> M[AI gateway]
+    M --> U[Delivery, OpenProject and workers]
+    U --> L[Renew credentials and check owner bindings]
+    L --> J[Start both backend connections and refresh frontend]
+    J --> Q[Verify live owners and publish core receipt]
+    Q --> N[Scheduled renewal and provider health checks]
+    B --> O[Observation timer]
+    O -->|Read service state| F
+    Q -->|Ready| F
+```
+
+The existing recovery latch can request a separate integrity recheck. A
+failed attempt cannot authorize normal scheduled renewal. External model
+health is checked after core readiness. Standalone operation has its own
+connection startup and does not use this sequence.
+
+For a cold boot, start the clock at the Windows boot event. Compare the
+supervisor and renewal unit journals for this boot with the private
+`runtime-observations/startup.json` events. Check the boot ID and use the
+matching activation receipt. The startup file describes the latest attempt,
+so include earlier failures, retries and lock waits from the journal. Use
+profile session manifests and the composition log to split the services phase.
+Count overlapping work once. Compare Windows available memory with Linux
+active memory, file cache and swap across the same intervals.
+
+| December 15 reference boot before this repair | Elapsed |
+| --- | ---: |
+| Windows boot through first supervisor start | 29 s |
+| Docker command missing and automatic retry delay | 62 s |
+| Retry waiting for early maintenance | 94 s |
+| Prerequisites, integrity and preparation | 60 s |
+| Service composition including Delivery | 338 s |
+| Credential delivery and renewal | 113 s |
+| Owner bindings and frontend | 33 s |
+| Final readiness | 57 s |
+| Total to core readiness, rounded | 13 min 6 s |
+
+The first successful scheduled renewal followed about 22 seconds later.
+A manual cache release occurred during service composition. These timings
+describe one observed boot. Recheck actual timing, memory, early connections
+and duplicate scans on a fresh login after installing the revised units.

@@ -110,18 +110,22 @@ started.
 
 ## Workstation memory budget and normal Console use
 
-Use the existing Windows-user `.wslconfig` to keep a measured VM ceiling and
-adequate swap. On the inspected48GiB workstation, the admitted stack plus one
-serialized Console build retained over10GiB available under the former24GiB
-default. A20GiB ceiling with6GiB swap leaves room for that measured workload
-while preserving Windows headroom. Re-measure before expanding workloads; this
-example is not a universal ceiling for every host or project.
+Set the Windows user's WSL memory ceiling for the installed RAM and measured
+workload. The previous 20 GiB example was sized on a 48 GiB workstation. A
+32 GiB host reached approximately 20 GiB of WSL working set during cold
+startup, leaving only about 4 GiB available in Windows. For that host, use
+14 GiB as a starting budget and retain 6 GiB swap. This limits WSL growth
+while keeping room for Windows applications. It does not guarantee a specific
+amount of free RAM. Verify startup and a serialized development build before
+accepting a smaller budget. Check swap traffic, memory stalls, failed services
+and Windows responsiveness during both. Restore the saved configuration and
+reassess if workloads cannot run within the budget.
 
 Preserve unrelated existing configuration. The memory entries are:
 
 ```ini
 [wsl2]
-memory=20GB
+memory=14GB
 swap=6GB
 
 [experimental]
@@ -134,8 +138,8 @@ backend services remain available. Use existing profile lifecycle controls only
 for workloads verified unnecessary; do not shut down required dependencies to
 make a memory graph look smaller.
 
-Microsoft's installedWSL3.0.3 [reclaim implementation](https://github.com/microsoft/WSL/blob/3.0.3/src/linux/init/util.cpp)
-requires a two-minute CPU window at or below0.5%. Reclaim is deferred while that
+Microsoft's installed WSL 3.0.3 [reclaim implementation](https://github.com/microsoft/WSL/blob/3.0.3/src/linux/init/util.cpp)
+requires a two-minute CPU window at or below 0.5%. Reclaim is deferred while that
 condition is unmet. DropCache is already the documented default; an explicit
 entry records intended policy and is not proof of changed behavior. Compare
 Linux active memory, reclaimable cache/pressure and Windows working set

@@ -25,6 +25,37 @@ sys.modules[SPEC.name] = module
 SPEC.loader.exec_module(module)
 
 
+class TransportTests(unittest.TestCase):
+    def test_single_retry_is_opt_in_and_only_for_interrupted_reads(self):
+        success = mock.MagicMock()
+        success.__enter__.return_value.read.return_value = b'{"ok":true}'
+        for method, enabled in (("GET", True), ("GET", False), ("POST", True), ("DELETE", True)):
+            client = module.ProviderClient("https://api.github.com", retry_reads=enabled)
+            client.opener = mock.Mock()
+            client.opener.open.side_effect = [module.error.URLError(ConnectionResetError("private")), success]
+            if method == "GET" and enabled:
+                self.assertEqual(client.call(method, "/app", bearer="synthetic"), {"ok": True})
+                self.assertEqual(client.opener.open.call_count, 2)
+                self.assertLess(client.opener.open.call_args.kwargs["timeout"], 15)
+            else:
+                with self.assertRaisesRegex(module.IdentityError, "interrupted") as exc:
+                    client.call(method, "/app", bearer="synthetic")
+                self.assertNotIn("private", str(exc.exception))
+                self.assertEqual(client.opener.open.call_count, 1)
+
+    def test_retry_is_bounded_and_excludes_http_errors_and_invalid_data(self):
+        for problem, calls in ((TimeoutError(), 2), (module.error.URLError("private"), 1),
+                               (module.error.HTTPError("private", 429, "", {}, None), 1),
+                               (json.JSONDecodeError("private", "", 0), 1)):
+            client = module.ProviderClient("https://api.github.com", retry_reads=True)
+            client.opener = mock.Mock()
+            client.opener.open.side_effect = problem
+            with self.assertRaises(module.IdentityError) as exc:
+                client.call("GET", "/app", bearer="synthetic")
+            self.assertNotIn("private", str(exc.exception))
+            self.assertEqual(client.opener.open.call_count, calls)
+
+
 class PublicSourceObservationTests(unittest.TestCase):
     def test_authenticated_gets_verify_exact_public_repository_and_main(self):
         binding = {"provider": "github", "provider_repository_id": "42", "full_name": "synthetic/sample-app"}

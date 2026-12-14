@@ -1402,6 +1402,25 @@ filename for this flag. Check the reader state in the renewal receipt and the
 consuming workload before treating delivery as complete. Keep tokens out of
 command arguments and logs.
 
+The five workflow identities get one live verification per credential generation
+in each normal timer run. Before reporting success the checker reads the owner
+bindings again, including the session, expiry, caller, Secret contents and
+resource version. A change during verification invalidates that proof. A 401
+on an otherwise current identity still triggers its existing replacement path.
+A new generation must pass a new live check.
+
+An interrupted GitHub or readiness read can retry once within the original
+timeout. This also applies to the GitHub reads used to prepare the five
+credentials. Token creation and revocation are never replayed. HTTP errors,
+invalid responses and scope failures do not trigger a transport retry.
+
+For a failed check, inspect the user journal for the credentials service. A
+workflow name and stage identify a binding, mounted file, readiness or GitHub
+failure. A group projection timeout means the files have not all arrived.
+A missing execution result reports an unavailable probe. Check the next
+scheduled receipt and remaining lifetime before intervening. Preserve existing
+access boundaries and do not copy command arguments or provider responses.
+
 For an explicit renewal rehearsal, use the existing action with its force flag:
 
 ```bash

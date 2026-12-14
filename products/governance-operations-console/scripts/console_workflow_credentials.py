@@ -195,6 +195,33 @@ const fs=require('node:fs');
 const crypto=require('node:crypto');
 const specs=SPECIFICATIONS;
 const reviewedIssuer=REVIEWED_ISSUER;
+// Emit only a closed diagnostic vocabulary. Never forward exceptions or bodies.
+let stage='binding', workflow='group', reason='invalid';
+async function read(url,headers,timeout) {
+  const signal=AbortSignal.timeout(timeout);
+  for(let attempt=0;attempt<2;attempt++){
+    try {
+      const response=await fetch(url,{headers,redirect:'error',signal});
+      if(stage==='github'&&response.status===200){
+        reason='invalid-json';
+        const value=await response.json();
+        reason='scope';
+        return {status:200,value};
+      }
+      reason='http-'+response.status;
+      return {status:response.status};
+    }catch(error){
+      const code=error.cause?.code;
+      if(error.name==='TimeoutError'||code==='ETIMEDOUT'||code==='UND_ERR_CONNECT_TIMEOUT')reason='timeout';
+      else if(['EAI_AGAIN','ECONNRESET','UND_ERR_SOCKET','UND_ERR_BODY_TIMEOUT','UND_ERR_HEADERS_TIMEOUT'].includes(code))reason='interrupted';
+      else throw error;
+      if(attempt||signal.aborted)throw error;
+      await new Promise(resolve=>setTimeout(resolve,250));
+      if(signal.aborted){reason='timeout';throw error;}
+      reason='unavailable';
+    }
+  }
+}
 (async()=>{for(const [enabled,issuer] of [
   ['OOS_PRODUCT_PUBLICATION_ENABLED','WGCF_PRODUCT_PUBLICATION_IMPLEMENTATION_REF'],
   ['OOS_WORKSPACE_INTAKE_ENABLED','WGCF_WORKSPACE_INTAKE_IMPLEMENTATION_REF']]){
@@ -203,12 +230,13 @@ const reviewedIssuer=REVIEWED_ISSUER;
 }
 // Kubelet updates projected volumes asynchronously. Wait once for the whole
 // group, without restarting the pod or revoking credentials still in use.
-if(WAIT_PROJECTION){const end=Date.now()+150000;while(true){
+if(WAIT_PROJECTION){stage='projection';reason='timeout';const end=Date.now()+150000;while(true){
   const ready=specs.every(s=>{try{return crypto.createHash('sha256').update(fs.readFileSync(process.env[s.file_env],'utf8').trim()).digest('hex')===s.token_digest;}catch{return false;}});
   if(ready)break;if(Date.now()>=end)throw Error('Credential projection is pending');
   await new Promise(resolve=>setTimeout(resolve,1000));
 }}
 const results={};for(const s of specs){
+  workflow=s.slug;stage='binding';reason='invalid';
   if(Object.entries(s.required).some(([k,v])=>process.env[k]!==v))throw Error(s.slug+': owner runtime binding is unavailable');
   const token=fs.readFileSync(process.env[s.file_env],'utf8').trim();
   if(!token.startsWith('ghs_'))throw Error(s.slug+': mounted installation credential is unavailable');
@@ -218,29 +246,39 @@ const results={};for(const s of specs){
     if(process.env[r.caller_env]!=='operator-orchestration-service'||
        crypto.createHash('sha256').update(process.env[r.secret_env]??'').digest('hex')!==r.secret_digest)
       throw Error(s.slug+': readiness credential delivery has not been consumed');
-    const response=await fetch(process.env[r.url_env]+'/v1/readiness/'+s.slug+'/'+'0'.repeat(64),{
-      headers:{'x-wgcf-caller-id':process.env[r.caller_env],'x-wgcf-caller-secret':process.env[r.secret_env]},
-      redirect:'error',signal:AbortSignal.timeout(5000)});
+    stage='readiness';reason='unavailable';
+    const response=await read(process.env[r.url_env]+'/v1/readiness/'+s.slug+'/'+'0'.repeat(64),
+      {'x-wgcf-caller-id':process.env[r.caller_env],'x-wgcf-caller-secret':process.env[r.secret_env]},5000);
     if(response.status!==404)throw Error(s.slug+': bounded readiness authentication read failed');
   }
+  stage='projection';reason='mismatch';
   if(crypto.createHash('sha256').update(token).digest('hex')!==s.token_digest)throw Error(s.slug+': credential delivery has not been consumed');
-  const response=await fetch('https://api.github.com/installation/repositories?per_page=2',{
-    headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},
-    redirect:'error',signal:AbortSignal.timeout(15000)});
+  stage='github';reason='unavailable';
+  const response=await read('https://api.github.com/installation/repositories?per_page=2',
+    {Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},15000);
   if(response.status===401){results[s.slug]={configured:true,token_consumed:true,http:401};continue;}
   if(response.status!==200)throw Error(s.slug+': provider credential check denied HTTP '+response.status);
-  const value=await response.json();
+  const value=response.value;
   if(value.total_count!==1||value.repositories?.length!==1||value.repositories[0].id!==s.id||value.repositories[0].full_name!==s.repository)
     throw Error(s.slug+': mounted credential has the wrong repository scope');
   results[s.slug]={configured:true,token_consumed:true,http:200,repository_id:s.id,
     ...(s.readiness?{readiness_authenticated:true}: {})};
-}console.log(JSON.stringify(results));})().catch(()=>{console.error('Required workflow credential or runtime binding failed its bounded check');process.exitCode=1;});
+}console.log(JSON.stringify(results));})().catch(()=>{console.log(JSON.stringify({workflow,stage,reason}));process.exitCode=1;});
 """.replace("SPECIFICATIONS", json.dumps(specs)).replace("REVIEWED_ISSUER", json.dumps(self.readiness_revision)).replace("CHECK_PROVIDER", "true" if provider else "false").replace("WAIT_PROJECTION", "true" if wait_projection else "false")
         namespace = next(iter(bindings.values()))[1].namespace
         result = self.run(["k3s", "kubectl", "-n", namespace, "exec", "deployment/operator-orchestration-service",
                            "--", "node", "-e", program], check=False)
         if result.returncode:
-            raise CredentialError("required workflow credentials failed the actual OOS runtime check")
+            detail = "probe unavailable"
+            try:
+                failure = json.loads(result.stdout)
+                slug, stage, reason = (failure[k] for k in ("workflow", "stage", "reason"))
+                if (slug in (*WORKFLOWS, "group") and stage in ("binding", "projection", "readiness", "github")
+                        and re.fullmatch(r"invalid|invalid-json|scope|interrupted|timeout|unavailable|mismatch|http-[1-5][0-9]{2}", reason)):
+                    detail = f"{slug} {stage} {reason}"
+            except (ValueError, TypeError, KeyError):
+                pass
+            raise CredentialError(f"required workflow credentials failed the actual OOS runtime check ({detail})")
         try:
             value = json.loads(result.stdout)
             if not isinstance(value, dict) or set(value) != set(WORKFLOWS):
@@ -267,8 +305,7 @@ const results={};for(const s of specs){
         except (KeyError, ValueError, TypeError):
             raise CredentialError("workflow credential expiry is missing or invalid") from None
 
-    def status(self) -> dict:
-        bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+    def _check_bindings(self, bindings: dict) -> None:
         current_caller, _ = self.readiness_source(bindings)
         encoded_caller = base64.b64encode(current_caller.encode()).decode()
         for slug in READINESS_WORKFLOWS:
@@ -279,7 +316,24 @@ const results={};for(const s of specs){
             if ((self.expiry(secret) - datetime.now(UTC)).total_seconds() < 300
                     or secret["metadata"]["annotations"][ANNOTATION + "dev-integration-session"] != target.session_id):
                 raise CredentialError(f"{slug}: workflow credential is expired or bound to a stale session")
-        results = self.probe(bindings)
+
+    def status(self) -> dict:
+        bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+        self._check_bindings(bindings)
+        return self._confirmed(bindings, self.probe(bindings))
+
+    def _confirmed(self, observed: dict, results: dict) -> dict:
+        # Use the one live proof only within this operation and only if a fresh
+        # owner read still names the exact generation that was checked.
+        bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+        for slug, (contract, target, secret) in bindings.items():
+            prior_contract, prior_target, prior = observed[slug]
+            if (prior_contract != contract or prior_target.session_id != target.session_id
+                    or prior_target.namespace != target.namespace
+                    or prior["metadata"]["resourceVersion"] != secret["metadata"]["resourceVersion"]
+                    or prior["data"] != secret["data"]):
+                raise CredentialError(f"{slug}: workflow identity changed during verification")
+        self._check_bindings(bindings)
         if any(result.get("http") != 200 for result in results.values()):
             raise CredentialError("a required workflow credential is not accepted by the provider")
         return {slug: {**results[slug], "expires_at": self.expiry(secret).isoformat()}
@@ -306,7 +360,7 @@ const results={};for(const s of specs){
             observed = self.probe(bindings, wait_projection=True)
             due = [slug for slug in WORKFLOWS if observed[slug].get("http") == 401]
             if not due:
-                return {"refreshed": [], "identities": self.status()}
+                return {"refreshed": [], "identities": self._confirmed(bindings, observed)}
         keys = {}
         prepared = []
         previous = []
@@ -324,7 +378,7 @@ const results={};for(const s of specs){
             for slug in due:
                 contract, target, secret = bindings[slug]
                 args = Namespace(app_id=WORKFLOWS[slug][0], installation_id=WORKFLOWS[slug][1],
-                                 private_key_file=keys[slug], provider_api_base_url=None, sandbox=False)
+                                 private_key_file=keys[slug], provider_api_base_url=None, sandbox=False, retry_reads=True)
                 client, token, _ = intake_identity.validated_token(args, contract)
                 prepared.append((slug, client, token))
             # Every key, App, installation and exact repository grant is proven
@@ -353,8 +407,8 @@ const results={};for(const s of specs){
                 self.consume(bindings, extra_annotations, reader_binding=reader_binding)
             else:
                 self.consume(bindings, extra_annotations)
-            self.probe(bindings, wait_projection=True)
-            current = self.status()
+            observed = self.probe(bindings, wait_projection=True)
+            current = self._confirmed(bindings, observed)
             for client, old in previous:
                 try:
                     client.revoke_token(old)

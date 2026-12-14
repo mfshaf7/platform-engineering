@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import argparse
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -13,7 +12,6 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -21,13 +19,8 @@ from unittest import mock
 
 import yaml
 
-
-SCRIPT = Path(__file__).with_name("agent_source_identity.py")
-SPEC = importlib.util.spec_from_file_location("agent_source_identity", SCRIPT)
-module = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader
-sys.modules[SPEC.name] = module
-SPEC.loader.exec_module(module)
+# Share the same identity module with the source-intent sandbox.
+import agent_source_identity as module
 
 
 REPOSITORY_IDS = {

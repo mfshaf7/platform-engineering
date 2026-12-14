@@ -27,6 +27,7 @@ The shared platform entrypoint docs are:
 - [../components/README.md](../components/README.md)
 - [../workflows/README.md](../workflows/README.md)
 - [dev-integration-profiles.md](dev-integration-profiles.md)
+- [Development storage maintenance](dev-storage.md)
 - [assess-environment-readiness.md](assess-environment-readiness.md)
 - [active-stack-runtime-drill.md](active-stack-runtime-drill.md)
 - [environment-complete-runtime-drill.md](environment-complete-runtime-drill.md)

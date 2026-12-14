@@ -29,7 +29,9 @@ A lock serializes all operations. Under normal operating conditions the targets 
 - The Platform Make targets for devint up, restore, reset and Console activation
   request checkpoints around a successful operation when installed. Cold
   recovery lacks a running baseline. Leave it free to start and capture after
-  readiness. Recheck the live activation marker on the timer. Direct external
+  readiness. When the timer first sees a changed, ready deployment, it
+  gives the completion hook two minutes to capture it. If that hook never
+  completes, the timer takes over on its next eligible check. Direct external
   deployment and migration commands do not inherit Make hooks.
 - For a coordinated merge, run the installed runner with `before-merge` once
   before the first PR, then `merge` after the final confirmed main update.
@@ -89,7 +91,10 @@ complete data check of both stores. Missing known snapshots block rotation.
 E keeps at least seven daily and four weekly full points, up to 96 recent
 work events, 24 recent hourly captures and 12 recent deployment captures,
 plus daily representatives. C keeps the last two in each category at
-rotation time. Unverified snapshots require inspection. Manual checkpoints
+rotation time. The two deployment slots hold the latest verified backup
+from before a change and the latest from after a change. Both drives protect
+each of these independently. If a change failed they can refer to different
+deployments. Unverified snapshots require inspection. Manual checkpoints
 are always outside this rule. Copy to separate offline media as well.
 
 ## Recover in isolation

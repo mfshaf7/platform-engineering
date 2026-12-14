@@ -1332,6 +1332,8 @@ def load_tests(loader, tests, pattern):
     tests.addTests(loader.loadTestsFromModule(test_ai_task_routing))
     import test_api_provider_connections
     tests.addTests(loader.loadTestsFromModule(test_api_provider_connections))
+    import test_platform_checkpoint
+    tests.addTests(loader.loadTestsFromModule(test_platform_checkpoint))
     return tests
 
 

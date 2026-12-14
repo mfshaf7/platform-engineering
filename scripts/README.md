@@ -276,3 +276,5 @@ product directory:
 - OpenProject: [products/openproject/scripts/README.md](../products/openproject/scripts/README.md)
 
 Do not add new product-specific scripts at the top level.
+
+See [Automatic checkpoints](../docs/runbooks/automatic-checkpoints.md) for the operator-local backup runner and source restore helper.

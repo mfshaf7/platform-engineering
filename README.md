@@ -326,3 +326,5 @@ platform-engineering/
 |-- scripts/
 `-- terraform/
 ```
+
+- [Automatic local recovery checkpoints](docs/runbooks/automatic-checkpoints.md)

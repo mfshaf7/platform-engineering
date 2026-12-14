@@ -199,7 +199,9 @@ openproject-uninstall:
 devint-up:
 	@test -n "$(PROFILE)$(COMPOSITION)" || { echo "PROFILE or COMPOSITION is required"; exit 1; }
 	@test -z "$(PROFILE)" -o -z "$(COMPOSITION)" || { echo "PROFILE and COMPOSITION are mutually exclusive"; exit 1; }
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" before-deploy; fi
 	python3 scripts/dev_integration.py up $(if $(COMPOSITION),--composition $(COMPOSITION),--profile $(PROFILE)) $(if $(OPERATOR),--operator $(OPERATOR),) $(if $(EXTRA_ARGS),$(EXTRA_ARGS),)
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" after-deploy; fi
 
 .PHONY: governance-console-session
 governance-console-session:
@@ -239,7 +241,9 @@ governance-console-product-publication:
 .PHONY: governance-console-complete-runtime
 governance-console-complete-runtime:
 	@test -n "$(ACTION)" || { echo "ACTION is required: validate, activate, status, restart, rollback, cleanup, teardown, verify-operating, or renew-session"; exit 1; }
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ] && [ "$(ACTION)" = activate ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" before-deploy; fi
 	python3 products/governance-operations-console/scripts/console_complete_runtime.py $(ACTION) $(if $(ARGS),$(ARGS),)
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ] && [ "$(ACTION)" = activate ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" after-deploy; fi
 
 .PHONY: governance-console-release-identity
 governance-console-release-identity:
@@ -271,7 +275,9 @@ devint-backup:
 devint-restore:
 	@test -n "$(PROFILE)" || { echo "PROFILE is required, for example: make devint-restore PROFILE=temporal BACKUP_FILE=/path/to/backup.sql CONFIRM=restore-temporal"; exit 1; }
 	@test -n "$(BACKUP_FILE)" || { echo "BACKUP_FILE is required"; exit 1; }
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" before-deploy; fi
 	DEVINT_BACKUP_FILE="$(BACKUP_FILE)" CONFIRM="$(CONFIRM)" python3 scripts/dev_integration.py restore --profile $(PROFILE) $(if $(OPERATOR),--operator $(OPERATOR),) $(if $(EXTRA_ARGS),$(EXTRA_ARGS),)
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" after-deploy; fi
 
 .PHONY: devint-down
 devint-down:
@@ -282,7 +288,9 @@ devint-down:
 .PHONY: devint-reset
 devint-reset:
 	@test -n "$(PROFILE)" || { echo "PROFILE is required, for example: make devint-reset PROFILE=idea-workflow"; exit 1; }
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" before-deploy; fi
 	CONFIRM="$(CONFIRM)" python3 scripts/dev_integration.py reset --profile $(PROFILE) $(if $(OPERATOR),--operator $(OPERATOR),) $(if $(EXTRA_ARGS),$(EXTRA_ARGS),)
+	@if [ -f "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" ]; then /usr/bin/python3 -I "$$HOME/.local/state/platform-core-recovery/automatic/runner.py" after-deploy; fi
 
 .PHONY: devint-promote-check
 devint-promote-check:

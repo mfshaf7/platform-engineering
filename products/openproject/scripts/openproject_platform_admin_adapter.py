@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import re
 import json
 import os
 import shlex
+import sys
 import subprocess
 import uuid
 from pathlib import Path
@@ -205,6 +208,76 @@ def run_operation(operation_id: str) -> int:
         cleanup_remote_directory(pod_name, remote_dir)
 
 
+# Same web container and application database as the existing runner. No Rails
+# boot, HTTP endpoint, operator-supplied SQL or credentials in the command line.
+# Only a digest leaves the container. An unknown schema forces the normal sync.
+VIEW_PROBE = r"""
+require "pg"
+require "digest"
+begin
+  db = PG.connect(ENV.fetch("DATABASE_URL"), password: ENV.fetch("OPENPROJECT_DB_PASSWORD"),
+                  connect_timeout: 3)
+  db.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+  db.exec("SET LOCAL statement_timeout = '6s'")
+  db.exec("SET LOCAL lock_timeout = '1s'")
+  db.exec("SET LOCAL jit = off")
+  db.exec("SET LOCAL max_parallel_workers_per_gather = 0")
+  digest = Digest::SHA256.new
+  # Lists can be normalized across projects. Include their storage and lookup
+  # rows, plus actual board contents (widget edits need not touch the parent).
+  sources = {
+    "projects" => "SELECT * FROM projects WHERE identifier = 'workspace-delivery-art'",
+    "work" => "SELECT id, status_id, type_id, version_id, lock_version FROM work_packages
+               WHERE project_id = (SELECT id FROM projects WHERE identifier = 'workspace-delivery-art')",
+    "values" => "SELECT id, customized_id, custom_field_id, value FROM custom_values
+                 WHERE customized_type = 'WorkPackage'",
+    "admins" => "SELECT id, status, type FROM users WHERE admin"
+  }
+  %w[custom_fields custom_fields_projects custom_fields_types custom_options
+     projects_types enabled_modules statuses types versions queries grids grid_widgets].each do |name|
+    sources[name] = "SELECT * FROM " + name
+  end
+  sources.each do |name, sql|
+    # Fixed-size, ordered row hashes avoid exporting or aggregating source text.
+    digest << name << ":"
+    count = 0
+    db.send_query("SELECT encode(sha256(convert_to(row_to_json(r)::text, 'UTF8')), 'hex') AS h
+                   FROM (" + sql + ") r ORDER BY h")
+    db.set_single_row_mode
+    while (result = db.get_result)
+      result.check
+      result.each_row { |row| digest << row.first; count += 1 }
+      result.clear
+    end
+    raise "missing project" if name == "projects" && count != 1
+  end
+  db.exec("COMMIT")
+  puts digest.hexdigest
+rescue StandardError
+  exit 1
+end
+"""
+
+
+def view_fingerprint() -> str:
+    operation = find_operation(load_contract(), "sync-delivery-art-views")
+    pod = openproject_pod()
+    result = subprocess.run(
+        [*kubectl_base(), "-n", openproject_namespace(), "exec", pod,
+         "-c", "openproject", "--", "bundle", "exec", "ruby", "-e", VIEW_PROBE],
+        text=True, capture_output=True, timeout=12,
+    )
+    value = result.stdout.strip()
+    if result.returncode or not re.fullmatch("[a-f0-9]{64}", value):
+        raise RuntimeError("Delivery view snapshot unavailable")
+    inputs = [openproject_namespace(), openproject_deployment(), pod,
+              os.environ.get("OPENPROJECT_DELIVERY_PI_NAMES", ""), operation, value]
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
+    for name in [*operation["internal_runner_files"], *operation["support_files"]]:
+        digest.update(hashlib.sha256((SCRIPT_DIR / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run a contract-defined OpenProject platform-admin operation inside the web pod."
@@ -214,7 +287,18 @@ def main() -> int:
         required=True,
         help="operation id declared in openproject-platform-admin-surface.json",
     )
+    parser.add_argument("--fingerprint", action="store_true",
+                        help="Check Delivery view inputs without running a repair")
     args = parser.parse_args()
+    if args.fingerprint:
+        if args.operation != "sync-delivery-art-views":
+            parser.error("Only Delivery view sync supports change detection")
+        try:
+            print(view_fingerprint())
+            return 0
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+            print("Delivery view snapshot unavailable", file=sys.stderr)
+            return 1
     return run_operation(args.operation)
 
 

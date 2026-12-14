@@ -69,9 +69,22 @@ class Credentials:
             self.session_manifest, self.workspace_root, contract, require_running=True,
         ))
 
-    def binding(self, slug: str) -> tuple[Any, Any, dict]:
+    def bindings(self) -> dict:
+        # One manifest/cluster observation per pass. Never reuse across a probe,
+        # renewal or confirmation. Each consumer keeps its own admission check.
+        group = {}
+        target = None
+        for slug in WORKFLOWS:
+            group[slug] = self.binding(slug, target=target)
+            target = group[slug][1]
+        return group
+
+    def binding(self, slug: str, *, target=None) -> tuple[Any, Any, dict]:
         contract, _ = self.contract(slug)
-        target = self.target(contract)
+        if target is None:
+            target = self.target(contract)
+        if target.profile_id not in contract.allowed_dev_integration_profiles:
+            raise CredentialError(f"{slug}: workflow profile is not admitted")
         result = self.run(["k3s", "kubectl", "-n", target.namespace, "get", "secret",
                            contract.runtime_secret_name, "-o", "json"], check=False)
         if result.returncode:
@@ -159,7 +172,7 @@ class Credentials:
                 self._project_binding(slug, contract, target, updated)
         # Fresh resourceVersions identify caller-only delivery and make a crash
         # between replacement and consumption retryable without minting tokens.
-        return {slug: self.binding(slug) for slug in WORKFLOWS}
+        return self.bindings()
 
     def probe(self, bindings: dict, *, provider: bool = True, wait_projection: bool = False) -> dict:
         _, readiness_url = self.readiness_source(bindings)
@@ -318,14 +331,14 @@ const results={};for(const s of specs){
                 raise CredentialError(f"{slug}: workflow credential is expired or bound to a stale session")
 
     def status(self) -> dict:
-        bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+        bindings = self.bindings()
         self._check_bindings(bindings)
         return self._confirmed(bindings, self.probe(bindings))
 
     def _confirmed(self, observed: dict, results: dict) -> dict:
         # Use the one live proof only within this operation and only if a fresh
         # owner read still names the exact generation that was checked.
-        bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+        bindings = self.bindings()
         for slug, (contract, target, secret) in bindings.items():
             prior_contract, prior_target, prior = observed[slug]
             if (prior_contract != contract or prior_target.session_id != target.session_id
@@ -340,7 +353,7 @@ const results={};for(const s of specs){
                 for slug, (_, _, secret) in bindings.items()}
 
     def renew(self, *, force: bool = False, extra_annotations: dict | None = None, reader_binding: dict | None = None, connection_binding: str | None = None) -> dict:
-        bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+        bindings = self.bindings()
         self.probe(bindings, provider=False)
         bindings = self.reconcile_readiness(bindings)
         due = [slug for slug, (_, target, secret) in bindings.items()
@@ -350,7 +363,7 @@ const results={};for(const s of specs){
         if not due:
             # Finish an interrupted delivery before judging the mounted token or
             # minting another one. A fresh Secret alone does not prove consumption.
-            bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+            # reconcile_readiness just read the complete group again.
             if connection_binding:
                 self.consume(bindings, extra_annotations, reader_binding=reader_binding, connection_binding=connection_binding)
             elif reader_binding:
@@ -400,7 +413,7 @@ const results={};for(const s of specs){
             # Always reconcile the delivery versions: this also repairs a crash
             # after Secret replacement but before pod consumption. No forced restart
             # occurs on an unchanged timer tick, and normal GitHub renewal leaves the pod unchanged.
-            bindings = {slug: self.binding(slug) for slug in WORKFLOWS}
+            bindings = self.bindings()
             if connection_binding:
                 self.consume(bindings, extra_annotations, reader_binding=reader_binding, connection_binding=connection_binding)
             elif reader_binding:

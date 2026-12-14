@@ -465,6 +465,12 @@ def resolve_runtime_composition(
                 f"profile binding {binding_id!r} uses an unsupported source kind",
             )
 
+    # The complete runtime adds a Temporal worker to the control fabric only
+    # in its admitted durable composition. No new endpoint or caller grant.
+    if (os.environ.get("DEVINT_WGCF_TEMPORAL_WORKER_ENABLED") == "true"
+            and {"governance-control-fabric", "temporal"} <= graph.keys()):
+        graph["governance-control-fabric"].add("temporal")
+
     visiting: set[str] = set()
     visited: set[str] = set()
     order: list[str] = []

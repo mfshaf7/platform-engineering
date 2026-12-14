@@ -21,6 +21,19 @@ class OpenProjectPlatformAdminAdapterTest(unittest.TestCase):
         self.assertIn("openproject_sync_delivery_art_views_runner.rb", operation["internal_runner_files"])
         self.assertIn("OPENPROJECT_DELIVERY_PI_NAMES", operation["pass_env"])
 
+    def test_view_detection_binds_inputs_and_rejects_incomplete_reads(self):
+        with mock.patch.object(MODULE, "openproject_pod", return_value="web"), \
+                mock.patch.object(MODULE.subprocess, "run") as runner:
+            runner.return_value = SimpleNamespace(returncode=0, stdout="a"*64)
+            original = MODULE.view_fingerprint()
+            self.assertIn("READ ONLY", runner.call_args.args[0][-1])
+            with mock.patch.dict(MODULE.os.environ, OPENPROJECT_DELIVERY_PI_NAMES="different"):
+                self.assertNotEqual(original, MODULE.view_fingerprint())
+            for status, value in [(0, "truncated"), (1, "a"*64)]:
+                runner.return_value = SimpleNamespace(returncode=status, stdout=value)
+                with self.assertRaises(RuntimeError):
+                    MODULE.view_fingerprint()
+
     def test_unknown_operation_raises(self) -> None:
         contract = MODULE.load_contract()
         with self.assertRaisesRegex(RuntimeError, "is not defined"):

@@ -87,7 +87,7 @@ def prepare(policy, *, state_root: Path, gateway: str, provider_secret: str, wgc
     return value
 
 
-def bind(policy, *, state_root: Path, operator: str, run):
+def bind(policy, *, state_root: Path, operator: str, run, collect=None):
     if not enabled(policy): return
     private = state_root / "private"; _private(private)
     value = _read(private / "instance-installation.json")
@@ -114,5 +114,11 @@ def bind(policy, *, state_root: Path, operator: str, run):
         "WGCF_INSTANCE_RECORDS_BASE_URL": f"http://{wgcf['service']}.{ns}.svc.cluster.local:{wgcf['port']}"}
     manifest = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": SECRET_NAME, "namespace": oos_ns}, "type": "Opaque", "stringData": env}
     run(["k3s", "kubectl", "apply", "-f", "-"], input_value=json.dumps(manifest))
+    if collect is not None:
+        entries = [{"name": key, "value": None, "valueFrom": {"secretKeyRef": {
+            "name": SECRET_NAME, "key": key}}} for key in sorted(env)]
+        collect({"spec": {"template": {"spec": {"containers": [
+            {"name": runtime["oos_deployment"], "env": entries}]}}}})
+        return
     run(["k3s", "kubectl", "-n", oos_ns, "set", "env", f"deployment/{runtime['oos_deployment']}", f"--from=secret/{SECRET_NAME}"])
     run(["k3s", "kubectl", "-n", oos_ns, "rollout", "status", f"deployment/{runtime['oos_deployment']}", "--timeout=300s"])

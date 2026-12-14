@@ -37,6 +37,9 @@ These support shared platform operations:
     credential custody, URL or host-port endpoint projection, declared caller
     and profile bindings, replay, redacted composition state, and read-only
     active-context projection for profile smoke
+- `dev_integration_helm.py`
+  - verifies local release inputs and live readiness against a private digest
+    before reusing an existing profile deployment
 - `dev_integration_preflight.py`
   - proves source dependencies, the operator-private runtime directory,
     user-systemd and auto-resume readiness, and zero pending Helm operations

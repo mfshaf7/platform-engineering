@@ -1032,7 +1032,7 @@ def revoke_repository_provisioning_identity(policy: dict[str, Any]) -> None:
     ))
 
 
-def write_repository_refresh_units() -> None:
+def write_repository_refresh_units(policy=None) -> None:
     """Reuse the local runtime's systemd lifecycle for purpose-bound renewal."""
     UNIT_ROOT.mkdir(parents=True, exist_ok=True)
     runtime_repo = repo_path("platform-engineering")
@@ -1041,11 +1041,13 @@ def write_repository_refresh_units() -> None:
         raise RuntimeError("python3 is unavailable for repository credential renewal")
     service = f"""[Unit]
 Description=Renew Governance Console admitted workflow credentials
-After=network.target
+After=network.target {composition_supervisor_unit(policy or validate_policy())}
 ConditionPathExists={STATE_ROOT / 'active.json'}
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
+Environment=GOMAXPROCS=2
 WorkingDirectory={runtime_repo}
 ExecStart={python} {runtime_repo / 'products/governance-operations-console/scripts/console_complete_runtime.py'} refresh-credentials
 TimeoutStartSec=900
@@ -1189,7 +1191,7 @@ def record_authority_status(policy: dict[str, Any]) -> dict[str, Any]:
         for owner in sorted(record_authority.OWNERS)}}
 
 
-def apply_record_authority_binding(policy: dict[str, Any], *, enabled: bool = True) -> None:
+def apply_record_authority_binding(policy: dict[str, Any], *, enabled: bool = True, collect=None) -> None:
     """Compose private data mounts without changing owner execution-source roots."""
     studio = str(RECORD_AUTHORITY_ROOT / "workspace-prototype-studio" if enabled else repo_path("workspace-prototype-studio"))
     governance = str(RECORD_AUTHORITY_ROOT / "workspace-governance" if enabled else repo_path("workspace-governance"))
@@ -1220,6 +1222,9 @@ def apply_record_authority_binding(policy: dict[str, Any], *, enabled: bool = Tr
                 "env": [{"name": name, "value": value} for name, value in environment.items()]}],
             "volumes": [{"name": name, "hostPath": {"path": value[0], "type": "Directory"}} for name, value in mounts.items()],
         }}}}
+        if container != "api" and collect is not None:
+            collect(patch)
+            continue
         if container == "api":
             # One fixed, read-only parent exposes only sanitized committed-source
             # clones. More-specific reviewed WG/Studio/Console mounts stay intact.
@@ -1452,7 +1457,44 @@ WantedBy=default.target
     run(["systemctl", "--user", "enable", "--now", UNIT_NAME])
 
 
-def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str) -> None:
+def publish_bindings(policy, patches):
+    """Publish one complete OOS pod template. Never pause a live deployment."""
+    if not patches:
+        return
+    ns, deployment = namespace(policy), policy["runtime"]["oos_deployment"]
+    container = {"name": deployment, "env": [], "volumeMounts": []}
+    annotations = {}
+    spec = {"containers": [container], "volumes": []}
+    for patch in patches:
+        template = patch["spec"]["template"]
+        pod = template["spec"]
+        if len(pod["containers"]) != 1 or pod["containers"][0]["name"] != deployment:
+            raise RuntimeError("unexpected Console binding target")
+        for key, value in template.get("metadata", {}).get("annotations", {}).items():
+            if key in annotations:
+                raise RuntimeError("duplicate Console annotation")
+            annotations[key] = value
+        for target, source, field, identity in (
+            (spec, pod, "volumes", "name"),
+            (container, pod["containers"][0], "volumeMounts", "mountPath"),
+            (container, pod["containers"][0], "env", "name"),
+        ):
+            for item in source.get(field, []):
+                if any(other[identity] == item[identity] for other in target[field]):
+                    raise RuntimeError("duplicate Console binding")
+                target[field].append(item)
+    combined = {"spec": {"template": {"metadata": {"annotations": annotations}, "spec": spec}}}
+    run(["k3s", "kubectl", "-n", ns, "patch", f"deployment/{deployment}",
+         "--type=strategic", "--patch-file=/dev/stdin"], input_value=json.dumps(combined))
+    run(["k3s", "kubectl", "-n", ns, "rollout", "status", f"deployment/{deployment}", "--timeout=300s"])
+
+
+def secret_environment(name, keys):
+    return [{"name": key, "value": None, "valueFrom": {"secretKeyRef": {
+        "name": name, "key": key}}} for key in sorted(keys)]
+
+
+def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str, *, collect=None) -> None:
     ns = namespace(policy)
     runtime = policy["runtime"]
     security = policy["security"]
@@ -1541,39 +1583,30 @@ def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str) 
             }],
         }}},
     }
-    run([
-        "k3s", "kubectl", "-n", ns, "patch",
-        f"deployment/{runtime['oos_deployment']}", "--type=strategic",
-        "--patch", json.dumps(state_patch, separators=(",", ":")),
-    ])
-    run([
-        "k3s", "kubectl", "-n", ns, "set", "env",
-        f"deployment/{runtime['oos_deployment']}", f"--from=secret/{SECRET_NAME}",
-    ])
     from console_project_runtime_publication import broker_environment
 
-    run([
-        "k3s", "kubectl", "-n", ns, "set", "env",
-        f"deployment/{runtime['oos_deployment']}",
-        "OOS_REPOSITORY_CUSTODY_ENABLED=true",
-        f"OOS_REPOSITORY_CUSTODY_STATE_ROOT={repository_oos['state_mount_path']}",
-        (
-            "WGCF_REPOSITORY_CUSTODY_BASE_URL="
+    template = state_patch["spec"]["template"]
+    # Even identical Secret references must trigger consumption after rebind.
+    template["metadata"] = {"annotations": {"governance.workspace/console-activation": secrets.token_hex(16)}}
+    environment = secret_environment(SECRET_NAME, secret_values)
+    environment.extend({"name": key, "valueFrom": None, "value": value} for key, value in {
+        "OOS_REPOSITORY_CUSTODY_ENABLED": "true",
+        "OOS_REPOSITORY_CUSTODY_STATE_ROOT": repository_oos["state_mount_path"],
+        "WGCF_REPOSITORY_CUSTODY_BASE_URL": (
             f"http://{repository_wgcf['service']}."
             f"{repository_wgcf['namespace_pattern'].replace('{operator}', operator())}:"
             f"{repository_wgcf['port']}"
         ),
-        f"WGCF_REPOSITORY_CUSTODY_CALLER_ID={repository_wgcf['caller_id']}",
-        broker_environment(policy.get("project_runtime")),
-    ])
-    run([
-        "k3s", "kubectl", "-n", ns, "rollout", "restart",
-        f"deployment/{runtime['oos_deployment']}",
-    ])
-    run([
-        "k3s", "kubectl", "-n", ns, "rollout", "status",
-        f"deployment/{runtime['oos_deployment']}", "--timeout=300s",
-    ])
+        "WGCF_REPOSITORY_CUSTODY_CALLER_ID": repository_wgcf["caller_id"],
+    }.items())
+    key, sep, value = broker_environment(policy.get("project_runtime")).partition("=")
+    environment.append({"name": key, "value": value, "valueFrom": None} if sep
+                       else {"name": key.removesuffix("-"), "$patch": "delete"})
+    template["spec"]["containers"][0]["env"] = environment
+    if collect is None:
+        publish_bindings(policy, [state_patch])
+    else:
+        collect(state_patch)
 
 
 def provider_catalog(policy: dict[str, Any], secret: str) -> dict[str, Any]:
@@ -1857,6 +1890,10 @@ def receipt(action: str, policy: dict[str, Any], proof: dict[str, Any]) -> Path:
     return target
 
 
+class LifecycleBusy(RuntimeError):
+    """An existing lifecycle operation owns this renewal interval."""
+
+
 @contextmanager
 def operating_proof_lock(*, blocking: bool = True):
     ensure_private(STATE_ROOT)
@@ -1875,7 +1912,7 @@ def operating_proof_lock(*, blocking: bool = True):
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
-            raise RuntimeError("complete runtime lifecycle is busy; credential renewal will retry") from None
+            raise LifecycleBusy("complete runtime lifecycle is busy; credential renewal will retry") from None
         yield
     finally:
         os.close(descriptor)
@@ -1986,26 +2023,32 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
     gateway = cni_gateway()
     write_provider_unit(policy, gateway, secret)
     journal.phase("bindings")
-    apply_kubernetes_binding(policy, gateway, secret)
-    apply_record_authority_binding(policy)
-    instance_records.bind(policy, state_root=STATE_ROOT, operator=operator(), run=run)
+    patches = []
+    apply_kubernetes_binding(policy, gateway, secret, collect=patches.append)
+    apply_record_authority_binding(policy, collect=patches.append)
+    instance_records.bind(policy, state_root=STATE_ROOT, operator=operator(), run=run, collect=patches.append)
     model_management.bind_oos(policy, state_root=STATE_ROOT,
         namespace=policy["runtime"]["namespace_pattern"].format(operator=operator()),
-        operator_id=policy["platform_operation_provider"]["operator_id"], run=run)
+        operator_id=policy["platform_operation_provider"]["operator_id"], run=run, collect=patches.append)
     profile_requests.bind_oos(policy, state_root=STATE_ROOT,
         namespace=policy["runtime"]["namespace_pattern"].format(operator=operator()),
-        operator_id=policy["platform_operation_provider"]["operator_id"], run=run)
+        operator_id=policy["platform_operation_provider"]["operator_id"], run=run, collect=patches.append)
+    publish_bindings(policy, patches)
     require_publication_owner_bindings(policy)
     if observation_refresh.enabled(policy):
         observation_refresh.refresh(STATE_ROOT, operator=operator(), wait_for_existing=True)
     journal.phase("frontend")
     run(cross_domain_command("activate"))
+    # The retained supervisor starts these after the backends. Keep on-failure
+    # recovery and the independently visible frontend, without racing login.
+    run(["systemctl", "--user", "disable", "governance-console-cross-domain-oos.service",
+         "governance-console-cross-domain-wgcf.service"])
     # Confirm direct artifact/consumer readiness before enabling the provider.
     # Its intentionally blocked capabilities cannot be their own repair gate.
     artifact_recovery.confirmed(STATE_ROOT)
     write_active_marker(policy)
     refresh_stale_provider(policy)
-    write_repository_refresh_units()
+    write_repository_refresh_units(policy)
     if observation_refresh.enabled(policy):
         observation_refresh.install(repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
             unit_root=UNIT_ROOT, run=run)
@@ -2180,7 +2223,7 @@ def restart_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) -> 
     journal.phase("frontend")
     run(cross_domain_command("restart"))
     write_active_marker(policy)
-    write_repository_refresh_units()
+    write_repository_refresh_units(policy)
     if observation_refresh.enabled(policy):
         observation_refresh.install(repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
             unit_root=UNIT_ROOT, run=run)
@@ -2530,6 +2573,9 @@ def main() -> int:
                 result = refresh_repository_credentials(policy, force=True) if args.force else actions[args.action](policy)
         print(f"complete Console runtime {args.action} succeeded: {result}")
         return 0
+    except LifecycleBusy as exc:
+        print(str(exc), file=sys.stderr)
+        return 75 if args.action == "refresh-credentials" and not args.force else 1
     except artifact_recovery.RecoveryDeferred as exc:
         print(f"complete Console runtime {args.action} deferred: {exc}", file=sys.stderr)
         return 75

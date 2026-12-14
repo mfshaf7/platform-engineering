@@ -21,6 +21,11 @@ class ObservationRefreshTests(unittest.TestCase):
 
     def runner(self, command):
         self.calls.append(command)
+        if "--ignore-not-found" in command:
+            rows = [{"kind": command[5].title(), "metadata": {"name": name, "namespace": command[3]},
+                     "spec": {"replicas": 1}, "status": {"readyReplicas": 1}}
+                    for name in reversed(command[6:-3])]
+            return subprocess.CompletedProcess(command, 0, json.dumps({"items": rows}), "")
         return subprocess.CompletedProcess(command, 0,
             json.dumps({"spec": {"replicas": 1}, "status": {"readyReplicas": 1}}), "")
 
@@ -33,7 +38,7 @@ class ObservationRefreshTests(unittest.TestCase):
         runtime = json.loads(runtime_path.read_text())
         health = json.loads(health_path.read_text())
         receipt = json.loads(receipt_path.read_text())
-        self.assertEqual(6, len(self.calls))
+        self.assertEqual(5, len(self.calls))
         self.assertTrue(all(command[:2] == ["k3s", "kubectl"] and "get" in command for command in self.calls))
         self.assertEqual(runtime["source"]["reference"], health["source"]["runtimeObservationRef"])
         self.assertEqual(refresh.observations.digest(health), receipt["projection_digest"])
@@ -50,6 +55,20 @@ class ObservationRefreshTests(unittest.TestCase):
         with self.assertRaisesRegex(refresh.observations.ObservationError, "stale"):
             refresh.status(self.root, run=run, now=self.now + timedelta(seconds=121))
         self.assertEqual(before, runtime_path.read_bytes())
+
+    def test_group_uses_exact_names_and_visible_absence(self):
+        def partial(command):
+            result = self.runner(command)
+            if "--ignore-not-found" in command:
+                result.stdout = json.dumps({"items": json.loads(result.stdout)["items"][:1]})
+            return result
+        self.publish(partial)
+        value = json.loads(refresh.paths(self.root)[1].read_text())
+        reasons = [item["runtime"]["reasonCode"] for item in value["components"]]
+        self.assertEqual(reasons.count("runtime_not_found"), 1)
+        self.assertEqual(reasons.count(None), 5)
+        with self.assertRaises(refresh.observations.ObservationError):
+            self.publish(lambda command: subprocess.CompletedProcess(command, 0, '{"items":[{}]}', ""))
 
     def test_collection_failure_preserves_old_bytes_and_next_refresh_recovers(self):
         self.publish()

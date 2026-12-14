@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -38,6 +39,43 @@ def bounded_runner(command):
         raise observations.ObservationError("Admitted workload observation timed out.") from None
 
 
+def grouped_reads(policy, operator, runner):
+    """Batch only exact names sharing a namespace and kind in this refresh."""
+    groups = {}
+    for component in policy.components:
+        ns = component.namespace_template.replace("{operator}", operator)
+        groups.setdefault((ns, component.kind), set()).add(component.name)
+    results = {}
+
+    def read(command):
+        ns, kind, name = command[3], command[5], command[6]
+        names = groups[ns, kind]
+        if len(names) < 2:
+            return runner(command)
+        if (ns, kind) not in results:
+            batch = runner([*command[:6], *sorted(names), "--ignore-not-found", "-o", "json"])
+            if batch.returncode:
+                raise observations.ObservationError("Cannot read admitted workload group.")
+            rows = {}
+            try:
+                for row in json.loads(batch.stdout)["items"]:
+                    meta = row["metadata"]
+                    key = meta["name"]
+                    if (key in rows or key not in names or meta["namespace"] != ns
+                            or row["kind"].lower() != kind):
+                        raise ValueError("unexpected workload")
+                    rows[key] = row
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise observations.ObservationError("Invalid admitted workload group.") from None
+            results[ns, kind] = rows
+        row = results[ns, kind].get(name)
+        if row is None:
+            return subprocess.CompletedProcess(command, 1, "", "NotFound")
+        return subprocess.CompletedProcess(command, 0, json.dumps(row), "")
+
+    return read
+
+
 def refresh(state_root, *, operator, runner=bounded_runner, now=None, wait_for_existing=False, collect_diagnostics=False):
     root, runtime_path, health_path, receipt_path = paths(state_root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -59,7 +97,7 @@ def refresh(state_root, *, operator, runner=bounded_runner, now=None, wait_for_e
         # Complete collection and validate both projections before any published
         # file changes. A failed collection leaves the previous evidence to
         # expire naturally; it never manufactures another healthy timestamp.
-        runtime = observations.build_projection(policy, operator=operator, runner=runner, now=now)
+        runtime = observations.build_projection(policy, operator=operator, runner=grouped_reads(policy, operator, runner), now=now)
         observations.validate_projection(runtime)
         health = observations.build_product_health_projection(policy, runtime, now=now)
         receipt = observations.create_product_health_receipt(policy, health, now=now)
@@ -100,6 +138,7 @@ ConditionPathExists={_systemd_path_value(state_root / 'active.json')}
 
 [Service]
 Type=oneshot
+Environment=GOMAXPROCS=2
 WorkingDirectory={_systemd_path_value(repo_root)}
 ExecStart={' '.join(_systemd_quote(value) for value in command)}
 TimeoutStartSec=80

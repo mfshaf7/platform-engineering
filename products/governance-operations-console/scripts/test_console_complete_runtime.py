@@ -1007,8 +1007,10 @@ class CompleteRuntimeTests(unittest.TestCase):
         self.assertEqual(publication[runtime.CONSOLE_CALLER], policy["platform_operation_provider"]["operator_id"])
         self.assertEqual(publication["retained-caller"], "operator:retained")
         self.assertNotIn("OOS_PRODUCT_PUBLICATION_ENABLED", document["stringData"])
-        patch_call = next(args for args, _kwargs in calls if "patch" in args)
-        state_patch = json.loads(patch_call[patch_call.index("--patch") + 1])
+        patches = [kwargs["input_value"] for args, kwargs in calls if "patch" in args]
+        self.assertEqual(len(patches), 1)
+        self.assertNotIn("secret-value-with-at-least-thirty-two-bytes", patches[0])
+        state_patch = json.loads(patches[0])
         pod = state_patch["spec"]["template"]["spec"]
         self.assertEqual(pod["volumes"], [
             {
@@ -1031,8 +1033,28 @@ class CompleteRuntimeTests(unittest.TestCase):
             },
         ])
         flattened = " ".join(" ".join(call) for call, _kwargs in calls)
-        self.assertIn("OOS_REPOSITORY_CUSTODY_ENABLED=true", flattened)
+        env = {row["name"]: row for row in pod["containers"][0]["env"]}
+        self.assertEqual(env["OOS_REPOSITORY_CUSTODY_ENABLED"]["value"], "true")
+        self.assertEqual(env["OOS_PLATFORM_OPERATION_PROVIDER_CALLER_SECRET"]["valueFrom"]["secretKeyRef"]["name"], runtime.SECRET_NAME)
+        self.assertNotIn("rollout restart", flattened)
         self.assertNotIn("--from=secret/operator-orchestration-service-repository-provisioning-provider", flattened)
+
+    def test_combined_rollout_publishes_once_and_rejects_conflicts(self):
+        policy = runtime.validate_policy()
+        name = policy["runtime"]["oos_deployment"]
+        def fragment(key):
+            return {"spec": {"template": {"metadata": {"annotations": {key: "bound"}},
+                "spec": {"containers": [{"name": name, "env": [{"name": key, "value": "1"}]}]}}}}
+        with patch.object(runtime, "run") as execute:
+            with self.assertRaisesRegex(RuntimeError, "duplicate"):
+                runtime.publish_bindings(policy, [fragment("A"), fragment("A")])
+            execute.assert_not_called()
+            runtime.publish_bindings(policy, [fragment("A"), fragment("B")])
+            self.assertEqual(execute.call_count, 2)
+            template = json.loads(execute.call_args_list[0].kwargs["input_value"])["spec"]["template"]
+            self.assertEqual(set(template["metadata"]["annotations"]), {"A", "B"})
+            self.assertEqual(len(template["spec"]["containers"][0]["env"]), 2)
+            self.assertIn("status", execute.call_args.args[0])
 
     def test_repository_private_key_uses_vault_stdin_and_private_temporary_file(self) -> None:
         policy = runtime.validate_policy()
@@ -1098,6 +1120,8 @@ class CompleteRuntimeTests(unittest.TestCase):
             timer = (units / runtime.REPOSITORY_REFRESH_TIMER).read_text()
             self.assertIn("WorkingDirectory=/tmp/reviewed-source", service)
             self.assertIn("refresh-credentials", service)
+            self.assertIn("After=network.target workspace-devint-accepted-idea-delivery-", service)
+            self.assertIn("SuccessExitStatus=75", service)
             self.assertIn("ConditionPathExists=", service)
             self.assertIn("OnUnitActiveSec=60s", timer)
             self.assertNotIn("VAULT_TOKEN", service)
@@ -1846,6 +1870,16 @@ class WorkflowCredentialTests(unittest.TestCase):
                                 if "readiness-caller-digest" not in key))
             self.assertFalse(any("restart" in args for args, _ in self.calls))
 
+    def test_shared_cluster_observation_is_scoped_to_one_read_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manager = self.manager(Path(temp))
+            manager.target = Mock(return_value=self.target)
+            manager.status()
+            self.assertEqual(manager.target.call_count, 2)
+            self.assertEqual(sum("get" in args for args, _ in self.calls), 10)
+            with self.assertRaisesRegex(runtime.workflow_credentials.CredentialError, "not admitted"):
+                manager.binding("workspace-intake", target=SimpleNamespace(profile_id="unapproved"))
+
     def test_force_renews_all_even_before_expiry(self):
         with tempfile.TemporaryDirectory() as temp:
             manager = self.manager(Path(temp))
@@ -2005,7 +2039,7 @@ class NativeWorkflowCredentialOwnershipTests(unittest.TestCase):
         # Read-only check of the real issuer. The candidate source is not
         # commissioned, and no credential or deployment is changed here.
         decision = runtime.yaml.safe_load((runtime.WORKSPACE_ROOT / "security-architecture" /
-            "docs/reviews/components/2026-10-15-governance-console-platform-operation.yaml").read_text())
+            runtime.validate_policy()["security"]["decision_ref"]).read_text())
         self.assertEqual(decision["status"], "accepted")
         self.manager.readiness_revision = decision["reviewed_revisions"]["workspace-governance-control-fabric"]
         bindings = {slug: self.manager.binding(slug) for slug in runtime.workflow_credentials.WORKFLOWS}
@@ -2132,7 +2166,7 @@ class LifecycleObservationLockTests(observation_tests.ObservationRefreshTests):
             self.publish()
         else:
             self.assertEqual([], errors)
-            self.assertEqual(6, len(self.calls))
+            self.assertEqual(5, len(self.calls))
             self.assertNotEqual(before, [path.read_bytes() for path in files])
 
     def test_lifecycle_waits_for_real_collector_lock_then_publishes(self):

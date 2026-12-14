@@ -11,8 +11,17 @@ If a drive is missing, its last report cannot update.
 Keep the recovery root together for an offline copy. Use `Backups/Manual`
 for dated checkpoints and `Backups/Recovery-Keys` for the encrypted recovery
 envelope. `Backups/Automatic` is a Restic repository. Never remove individual
-packs, locks, indexes or snapshots in Explorer. Manual checkpoints and
-`Archive` are outside rotation. Verify the static file list from the
+packs, locks, indexes or snapshots in Explorer. Manual checkpoints stay
+outside rotation. The optional `Archive` folder holds historical material
+on older installations. The timer never creates or removes it. Once the
+folder is retired, the overview links to recovery tools in its place.
+
+Before retiring an old set, verify current restores, unpublished work,
+and the independent recovery keys. Keep unique keys and essential recovery
+records outside the retiring folder. Remove only the approved dated sets.
+Update local instructions and checksums and verify both reports again.
+
+Verify the static file list from the
 root with `sha256sum -c System/Checksums/SHA256SUMS`. Compare it with a
 trusted copy. The changing status, page and Restic repository have separate
 checks. See `Recovery-Tools/RESTORE.txt` for installation-specific steps.

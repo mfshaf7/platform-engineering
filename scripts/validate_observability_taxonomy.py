@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -367,6 +372,82 @@ def validate_rule(
     return scanned
 
 
+def validate_operator_routes(repo_root: Path, errors: list[str]) -> None:
+    """Check the actual Services from the pinned chart, including name truncation."""
+    catalog = load_yaml_mapping(repo_root / "docs/runbooks/platform-operator-catalog.yaml")
+    ports = {
+        entry["id"]: urlsplit(entry["operatorUrl"].split()[0]).port
+        for entry in catalog["surfaces"] if entry["category"] == "observability"
+    }
+    # Never pull an arbitrary OCI address or render an unverified chart from a PR.
+    chart = "kube-prometheus-stack"
+    url = f"oci://ghcr.io/prometheus-community/charts/{chart}"
+    version = "58.2.2"
+    checksum = "e273b3008d2f9306676acb3f586937c95b39ecf9435573840c40728b9dc39c81"
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path.home() / ".cache/helm/repository" / f"{chart}-{version}.tgz"
+        if not archive.is_file():
+            subprocess.run(["helm", "pull", url, "--version", version, "--destination", tmp],
+                           check=True, timeout=90)
+            archive = Path(tmp) / archive.name
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != checksum:
+            raise SystemExit(f"{archive.name}: unexpected chart digest")
+
+        for lane in ("stage", "prod"):
+            env = repo_root / "environments" / lane
+            app = load_yaml_mapping(env / "argocd/observability-app.yaml")
+            source = app["spec"]["source"]
+            if (source["repoURL"], source["chart"], source["targetRevision"]) != (url, chart, version):
+                errors.append(f"{lane}: review the new observability chart and update the validation pin")
+                continue
+            namespace = app["spec"]["destination"]["namespace"]
+            helm = source["helm"]
+            if set(helm) - {"releaseName", "values"}:
+                errors.append(f"{lane}: route check requires all Helm inputs to be rendered")
+                continue
+            release = helm.get("releaseName", app["metadata"]["name"])
+            rendered = subprocess.check_output(
+                ["helm", "template", release, str(archive), "--namespace", namespace, "-f", "-",
+                 "--show-only", "templates/prometheus/service.yaml",
+                 "--show-only", "templates/alertmanager/service.yaml",
+                 "--show-only", "charts/grafana/templates/service.yaml"],
+                input=helm["values"], text=True, timeout=45,
+            )
+            services = {
+                doc["spec"]["selector"]["app.kubernetes.io/name"]: doc
+                for doc in yaml.safe_load_all(rendered) if doc and doc["kind"] == "Service"
+            }
+            overlay = load_yaml_mapping(env / "argocd/platform-dashboards-app.yaml")["spec"]
+            proxy = env / "observability-assets/operator-ui-auth-proxy.yaml"
+            kustomization = load_yaml_mapping(proxy.parent / "kustomization.yaml")
+            if (
+                overlay["destination"]["namespace"] != namespace
+                or overlay["source"]["path"] != proxy.parent.relative_to(repo_root).as_posix()
+                or kustomization.get("namespace") != namespace
+                or proxy.name not in kustomization["resources"]
+            ):
+                errors.append(f"{lane}: operator proxy must be included in the {namespace} overlay")
+            docs = {doc["kind"]: doc for doc in yaml.safe_load_all(proxy.read_text()) if doc}
+            config = docs["ConfigMap"]["data"]["nginx.conf"]
+            listeners = {p["name"]: p for p in docs["Service"]["spec"]["ports"]}
+            for role in ("prometheus", "alertmanager", "grafana"):
+                service = services[role]
+                name = service["metadata"]["name"]
+                if service["metadata"]["namespace"] != namespace:
+                    errors.append(f"{lane}: {name} is outside {namespace}")
+                if role == "grafana":
+                    (listener,) = service["spec"]["ports"]
+                else:
+                    listener = listeners[role]
+                    (web,) = [p for p in service["spec"]["ports"] if p["name"] == "http-web"]
+                    address = f"{name}.{namespace}.svc.cluster.local:{web['port']}"
+                    upstream = rf"(?m)^\s*upstream\s+{role}_upstream\s*\{{\s*server\s+{re.escape(address)};\s*\}}"
+                    if not re.search(upstream, config):
+                        errors.append(f"{lane}: {role} upstream must target {address}")
+                if listener.get("nodePort") != ports[f"{role}-{lane}"]:
+                    errors.append(f"{lane}: {role} NodePort disagrees with the operator catalog")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate the platform observability baseline and overlay taxonomy."
@@ -376,6 +457,10 @@ def main() -> int:
         default=Path(__file__).resolve().parents[1],
         type=Path,
         help="platform-engineering repository root",
+    )
+    parser.add_argument(
+        "--check-routes", action="store_true",
+        help="Render the pinned chart and verify operator routes for stage and production.",
     )
     args = parser.parse_args()
 
@@ -413,6 +498,8 @@ def main() -> int:
             rule["shared_roots"] = list(policy.get("shared_product_asset_roots", []))
         scanned_files += validate_rule(repo_root, model, policy_root, rule, errors)
 
+    if args.check_routes:
+        validate_operator_routes(repo_root, errors)
     if errors:
         raise SystemExit("\n".join(errors))
 

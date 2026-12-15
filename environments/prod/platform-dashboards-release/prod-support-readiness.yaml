@@ -15,6 +15,8 @@ modelRefs:
 environmentContractRef:
   deploymentContractRefs:
     - path: environments/prod/argocd/platform-dashboards-app.yaml
+    - path: environments/prod/observability-assets/operator-ui-auth-proxy.yaml
+      kind: operator-ui-auth-proxy
   supportingContractRefs:
     - path: environments/prod/argocd/observability-app.yaml
       role: platform-baseline-grafana-host

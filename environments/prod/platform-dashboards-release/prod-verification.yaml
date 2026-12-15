@@ -21,13 +21,15 @@ environmentContractRef:
   deploymentContractRefs:
     - path: environments/prod/argocd/platform-dashboards-app.yaml
       kind: argocd-application
+    - path: environments/prod/observability-assets/operator-ui-auth-proxy.yaml
+      kind: operator-ui-auth-proxy
   supportingContractRefs:
     - path: environments/prod/argocd/observability-app.yaml
       role: platform-baseline-grafana-host
   runtime:
     namespace: observability
   sourceRefs:
-    platformEngineering: 4dab00cdf00f9490b7e3496051a241904ec5630e
+    platformEngineering: null  # Record the tested revision during verification.
   requiredChecks:
     - argo-contract-state
     - dashboard-assets-sync

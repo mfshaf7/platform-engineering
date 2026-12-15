@@ -530,7 +530,7 @@ validate:
 	python3 scripts/validate_environment_readiness.py status stage
 	python3 scripts/validate_environment_readiness.py status prod
 	python3 scripts/validate_single_host_scaling.py
-	python3 scripts/validate_observability_taxonomy.py
+	python3 scripts/validate_observability_taxonomy.py --check-routes
 	bash dev-integration/profiles/temporal/scripts/validate_chart.sh
 	python3 dev-integration/profiles/temporal/scripts/test_controlled_proof.py
 	helm lint charts/openclaw-gateway

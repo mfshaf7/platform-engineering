@@ -28,9 +28,9 @@ environmentContractRef:
     namespace: observability-stage
     identity: platform-baseline
   compatibilityNotes:
-    - Compatibility-phase Argo and service names remain OpenClaw-shaped.
+    - Grafana uses platform-observability-stage. Prometheus and Alertmanager use platform-observability-sta as their Service prefix.
   sourceRefs:
-    platformEngineering: 4dab00cdf00f9490b7e3496051a241904ec5630e
+    platformEngineering: b96582be3e7fd3073a8d8427dd42447bcb2efcc9
   requiredChecks:
     - argo-contract-state
     - grafana-path

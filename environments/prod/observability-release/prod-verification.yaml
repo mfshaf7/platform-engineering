@@ -32,9 +32,9 @@ environmentContractRef:
       prometheus: http://127.0.0.1:32090
       alertmanager: http://127.0.0.1:32093
   compatibilityNotes:
-    - Compatibility-phase Argo and service names remain OpenClaw-shaped.
+    - Grafana uses platform-observability-prod. Prometheus and Alertmanager use platform-observability-pro as their Service prefix.
   sourceRefs:
-    platformEngineering: 4dab00cdf00f9490b7e3496051a241904ec5630e
+    platformEngineering: b96582be3e7fd3073a8d8427dd42447bcb2efcc9
   requiredChecks:
     - argo-contract-state
     - grafana-path

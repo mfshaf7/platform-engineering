@@ -255,7 +255,10 @@ the current product script inventory and doc markers.
 baseline and overlay model so alerts, recording rules, dashboards, release
 records, and product overlay catalogs cannot drift away from the agreed
 platform-baseline / shared-component-overlay / product-overlay split without
-being caught in validation.
+being caught in validation. The `--check-routes` option used by `make validate`
+compares the proxy destinations and catalog ports with the pinned chart. It
+reads the Helm repository cache or pulls a temporary checksum-verified copy.
+See [monitoring operations](../docs/components/observability/operations.md#paused-route-recovery).
 
 `validate_single_host_scaling.py` checks the Git-managed platform runtime
 surfaces under `environments/`, `products/`, and chart values files so new

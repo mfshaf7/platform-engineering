@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -239,39 +240,93 @@ exec "$@" -U "${POSTGRES_USER:-postgres}"''', "backup"]
     return data
 
 
-def capture_data(c, target):
-    dest = target/"data"
-    dest.mkdir()
-    pods = json.loads(run("kubectl", "get", "pods", "-A", "-o", "json"))["items"]
-    databases = capture_pg(c, dest, pods)
-    volumes = []
-    pvs = json.loads(run("kubectl", "get", "pv", "-o", "json"))["items"]
-    sources = {(ns,claim) for ns,claim in c["volumes"]}
-    owners = set(c["db"]) | {ns for ns,_ in sources}
+VOLUME_ROOT = "/var/lib/rancher/k3s/storage"
+VOLUME_EXCLUDES = ("model-management/logins", ".minio.sys/tmp", ".minio.sys/multipart")
+
+
+def volume_plan(c, pods, pvs):
+    sources = {(ns, claim) for ns, claim in c["volumes"]}
+    require(len(sources) == len(c["volumes"]), "duplicate volume enrollment")
+    owners = set(c["db"]) | {ns for ns, _ in sources}
     discovered = {(p["metadata"]["namespace"], v["persistentVolumeClaim"]["claimName"])
                   for p in pods if p["metadata"]["namespace"] in owners
                   for v in p["spec"].get("volumes", []) if "persistentVolumeClaim" in v
                   and "postgres" not in v["persistentVolumeClaim"]["claimName"]}
     require(discovered <= sources, "new operational volume needs backup enrollment")
+    plan = {}
     for ns, claim in c["volumes"]:
-        paths = [item["spec"]["local"]["path"] for item in pvs if item["status"]["phase"] == "Bound"
+        require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", ns) and
+                re.fullmatch(r"[a-z0-9][a-z0-9.-]*", claim), "invalid volume enrollment")
+        paths = [item["spec"].get("local", {}).get("path", "") for item in pvs
+                 if item["status"]["phase"] == "Bound"
                  and item["spec"].get("claimRef", {}).get("namespace") == ns
                  and item["spec"]["claimRef"]["name"] == claim]
-        require(len(paths) == 1 and re.fullmatch(r"/var/lib/rancher/k3s/storage/pvc-[0-9a-f-]{36}_" +
+        require(len(paths) == 1 and re.fullmatch(re.escape(VOLUME_ROOT) + r"/pvc-[0-9a-f-]{36}_" +
                 re.escape(ns+"_"+claim), paths[0]), "invalid or missing local volume")
-        file = dest/(ns+"--"+claim+".tgz")
-        with file.open("xb") as out:
-            run(WSL, "-d", c["distro"], "-u", "root", "--exec", "/usr/bin/tar",
-                "-C", paths[0], "--one-file-system", "--exclude=*.lock",
-                "--exclude=./model-management/logins", "--exclude=./.minio.sys/tmp",
-                "--exclude=./.minio.sys/multipart", "-czf", "-", ".", out=out)
-        run("gzip", "-t", file)
-        with tarfile.open(file) as t:
-            for item in t:
-                require((item.isfile() or item.isdir()) and not Path(item.name).is_absolute()
-                        and ".." not in Path(item.name).parts, "unsafe volume entry")
-        volumes.append(dict(namespace=ns, claim=claim, file=file.name))
-    save(dest/"inventory.json", {"databases": databases, "volumes": volumes})
+        plan[Path(paths[0]).name] = dict(namespace=ns, claim=claim, file=ns+"--"+claim+".tgz")
+    require(len({v["file"] for v in plan.values()}) == len(plan), "duplicate volume filename")
+    return plan
+
+
+def split_volumes(stream, plan, dest):
+    # GNU tar visits named roots in argument order. Never extract a path supplied by tar.
+    with gzip.GzipFile(fileobj=stream, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as batch:
+        member = batch.next()
+        for root, entry in plan.items():
+            require(member and member.name == root and member.isdir(), "missing or unexpected volume root")
+            file = dest/entry["file"]
+            with tarfile.open(file, "x:gz", format=tarfile.GNU_FORMAT) as archive:
+                while member and (member.name == root or member.name.startswith(root+"/")):
+                    name = "." + member.name[len(root):]
+                    require((member.isfile() or member.isdir()) and ".." not in name.split("/")
+                            and not member.pax_headers, "unsafe volume entry")
+                    archive.addfile(member.replace(name=name), batch.extractfile(member) if member.isfile() else None)
+                    batch.members.clear()
+                    archive.members.clear()
+                    member = batch.next()
+                    require(not member or member.name != root, "duplicate volume root")
+            run("gzip", "-t", file)
+            with tarfile.open(file, "r:gz") as check:
+                first = check.next()
+                require(first and first.name == "." and first.isdir(), "invalid volume archive root")
+                while item := check.next():
+                    require((item.isfile() or item.isdir()) and item.name.startswith("./")
+                            and ".." not in item.name.split("/"), "unsafe volume archive")
+                    check.members.clear()
+        require(member is None, "unexpected volume in export")
+        # tarfile accepts missing end blocks. Check both the tar terminator and gzip trailer.
+        raw.seek(batch.offset)
+        limit = tarfile.RECORDSIZE + tarfile.BLOCKSIZE
+        padding = raw.read(limit + 1)
+        require(2*tarfile.BLOCKSIZE <= len(padding) <= limit and not any(padding)
+                and (batch.offset + len(padding)) % tarfile.RECORDSIZE == 0,
+                "invalid volume export trailer")
+
+
+def export_volumes(c, plan, dest):
+    if not plan:
+        return
+    # Only the existing read-only tar command runs as root. Stage compressed bytes
+    # in a private temporary file so no archive or stdout is buffered in memory.
+    with tempfile.TemporaryFile(dir=dest) as stream:
+        run(WSL, "-d", c["distro"], "-u", "root", "--exec", "/usr/bin/tar",
+            "-C", VOLUME_ROOT, "--format=gnu", "--one-file-system", "--anchored",
+            "--wildcards-match-slash", "--exclude=*/*.lock", "--no-wildcards-match-slash",
+            *("--exclude=*/"+name for name in VOLUME_EXCLUDES),
+            "-czf", "-", "--", *plan, out=stream, timeout=180*len(plan))
+        stream.seek(0)
+        split_volumes(stream, plan, dest)
+
+
+def capture_data(c, target):
+    dest = target/"data"
+    dest.mkdir()
+    pods = json.loads(run("kubectl", "get", "pods", "-A", "-o", "json"))["items"]
+    pvs = json.loads(run("kubectl", "get", "pv", "-o", "json"))["items"]
+    plan = volume_plan(c, pods, pvs)
+    databases = capture_pg(c, dest, pods)
+    export_volumes(c, plan, dest)
+    save(dest/"inventory.json", {"databases": databases, "volumes": list(plan.values())})
 
 
 def capture_host(c, target, full):

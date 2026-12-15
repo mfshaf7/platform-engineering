@@ -68,6 +68,28 @@ A lock serializes all operations. Under normal operating conditions the targets 
   the operation. A remote merge can occur between polls. It cannot be
   intercepted before it happens by an offline workstation.
 
+### Volume capture on WSL
+
+The runner checks the entire enrollment against bound volumes first. It
+asks WSL to run the existing read-only tar command once for the named
+directories, in order. The operator process splits the compressed stream
+in private scratch space. Each volume still has its own archive with the
+same filename and relative paths. Keep space for the temporary stream
+alongside the archives. The command has a total time budget of three
+minutes per enrolled volume.
+
+With one or more volumes, hourly data capture makes two direct Windows
+process calls, for the host memory check and volume export. A full or
+deployment capture also reads the startup task. Source checks do none of
+these. These counts exclude database and remote requests.
+
+A missing volume, unsafe member, interrupted transfer or failed archive
+check stops publication of that capture. Check enrollment, host health
+and free space before retrying. Keep the last verified pair. For rollback,
+reinstall the previous reviewed runner from its matching approved checkout
+and verify a new full checkpoint on both drives. Recovery uses the same
+individual archives across versions.
+
 ## Prerequisites and installation
 
 Use a trusted reviewed checkout and the original unprivileged Linux account.

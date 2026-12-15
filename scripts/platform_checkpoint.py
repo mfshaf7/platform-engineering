@@ -460,6 +460,8 @@ def complete(c, pending, state, temp):
     if "deployment" in pending and pending["kind"] != "before-deploy":
         state["deployment"] = pending["deployment"]
         state.pop("ready_deployment", None)
+    if pending["kind"] == "after-deploy":
+        state["last_verified_deployment"] = original
     state.pop("pending", None)
     save(STATE/"status.json", state)
     print("Verified both recovery stores", pending["kind"], original[:12], mirror[:12], flush=True)
@@ -745,10 +747,13 @@ def tick(c, state, action):
     boot = BOOT.read_text().strip()
     healthy(c, False)
     scratch = STATE/"scratch"
-    scratch.mkdir(exist_ok=True)
-    for path in scratch.glob("job-*"):
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
+    scratch.mkdir(exist_ok=True, mode=0o700)
+    # TemporaryDirectory owns this run's outputs. An interrupted export can
+    # contain sensitive recovery material. A name alone never transfers custody.
+    require(scratch.resolve() == scratch and scratch.stat().st_uid == os.getuid()
+            and not scratch.stat().st_mode & 0o077, "unsafe checkpoint scratch directory")
+    if any(scratch.iterdir()):
+        print("Previous checkpoint scratch requires private review", file=sys.stderr)
     if state.get("boot") != boot:
         for n in (0, 1):
             restic(c, n, "unlock")
@@ -907,6 +912,21 @@ WantedBy=timers.target
     run("systemctl", "--user", "enable", "--now", timer.name)
 
 
+def notify_storage(previous, state):
+    """Best effort only, outside the backup lock and only on a new verified pair."""
+    completed = state.get("last_verified_deployment")
+    if not completed or completed == previous:
+        return
+    unit = HOME / ".config/systemd/user/platform-dev-storage.service"
+    try:
+        if not unit.is_file() or unit.is_symlink() or not unit.read_text().startswith(
+                "# Platform dev storage v2\n"):
+            return
+        run("systemctl", "--user", "start", "--no-block", unit.name, timeout=10)
+    except (OSError, RuntimeError, UnicodeError, sp.TimeoutExpired):
+        print("Storage maintenance deferred. Check the service journal.", file=sys.stderr)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -931,12 +951,14 @@ def main():
         require(not key.is_symlink() and not (key.stat().st_mode & 0o077) and
                 key.stat().st_uid == os.getuid(), "insecure archive key")
         state = read(STATE/"status.json") if (STATE/"status.json").exists() else dict(history={}, times={})
+        previous = state.get("last_verified_deployment")
         try:
             tick(c, state, args.action)
         except Exception as exc:
             status(c, state, "Deferred or failed  " + (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__))
             raise
         status(c, state, "Last check succeeded" if not state.get("pending") else "Verification pending")
+    notify_storage(previous, state)
 
 
 if __name__ == "__main__":

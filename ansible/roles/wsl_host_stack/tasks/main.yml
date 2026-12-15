@@ -186,3 +186,27 @@
     name: "{{ platform_windows_vault_unseal_service_name }}"
     enabled: true
   when: platform_windows_vault_unseal_enabled | bool
+
+- name: Configure WSL memory protection for Docker Desktop
+  when: platform_wsl_memory_protection | bool
+  tags: [wsl_memory]
+  block:
+    - name: Install the fixed WSL memory check and socket watcher
+      copy:
+        src: "{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - platform-wsl-memory.path
+        - platform-wsl-memory.service
+    - name: Watch Docker attachment and check an already running engine
+      systemd:
+        daemon_reload: true
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - platform-wsl-memory.path
+        - platform-wsl-memory.service

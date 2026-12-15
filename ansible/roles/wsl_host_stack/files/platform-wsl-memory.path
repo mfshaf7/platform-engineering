@@ -1,0 +1,9 @@
+[Unit]
+Description=Check WSL memory settings when Docker Desktop attaches
+ConditionVirtualization=wsl
+
+[Path]
+PathChanged=/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target

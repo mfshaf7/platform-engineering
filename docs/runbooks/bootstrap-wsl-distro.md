@@ -152,3 +152,49 @@ current handoff and prove restart readiness. After restart, verify the actual
 guest ceiling/swap, managed Console artifact, credential timer, backend owner
 reads and Windows/Linux memory measurements. Keep the original configuration
 backup and prior accepted artifact for rollback.
+
+### Docker Desktop and WSL memory fragmentation
+
+On a single-operator WSL workstation using Docker Desktop, a Windows client can
+lose a connection when the kernel cannot allocate one contiguous 512 KiB
+block. Check for an order-7 failure in `vmbus_alloc_ring` alongside
+`hvs_probe` and inspect `/proc/buddyinfo`. A count of zero at order 7 and
+above in every usable zone explains a failed allocation even with free memory.
+Investigate disk errors, hardware errors and process crashes separately.
+
+The opt-in check restores Linux defaults for proactive compaction (20) and
+watermark boosting (15000) only when their values are zero. These controls
+affect all distributions sharing the kernel. Compaction can add CPU work and
+latency. Use this only when zero is unintended. The check preserves all
+nonzero choices and never changes the WSL ceiling, swap, cache or network
+defaults. See [Linux VM settings](https://docs.kernel.org/admin-guide/sysctl/vm.html)
+and the [Docker Desktop report](https://github.com/docker/desktop-feedback/issues/809).
+
+Record the current values. In a reviewed Platform checkout use the existing
+WSL provisioning authority and limit the play to this host and tag.
+
+```sh
+sysctl vm.compaction_proactiveness vm.watermark_boost_factor
+ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg" ansible-playbook \
+  -i ansible/inventory/hosts.ini ansible/playbooks/provision-wsl-host.yml \
+  --limit openclaw-wsl --tags wsl_memory -e platform_wsl_memory_protection=true
+systemctl is-enabled platform-wsl-memory.path platform-wsl-memory.service
+systemctl is-active platform-wsl-memory.path
+journalctl -b -u platform-wsl-memory.service
+sysctl vm.compaction_proactiveness vm.watermark_boost_factor
+```
+
+At boot the one-shot service checks for an existing Docker socket. The path
+unit watches for changes to `/run/docker.sock` including a later attachment.
+The service requires WSL, the Desktop shared-socket directory and a Unix
+socket. It never sends Docker commands. It exits after each check. Confirm
+the values after the next real Docker startup. If Desktop resets a value
+without recreating the socket, inspect the journal and run
+`sudo systemctl start platform-wsl-memory.service` once after attachment.
+
+For rollback disable both units with
+`sudo systemctl disable --now platform-wsl-memory.path platform-wsl-memory.service`.
+Remove only the two matching installed unit files in `/etc/systemd/system`,
+run `sudo systemctl daemon-reload`, and restore the recorded values with
+`sudo sysctl -w` only if they still match the applied settings. Omit the opt-in
+on future runs. Without the opt-in the play leaves existing units alone.

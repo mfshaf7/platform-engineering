@@ -16,6 +16,8 @@ import tempfile
 
 ARTIFACT_ROOT = Path.home() / ".local/state/platform-engineering/governance-console-cross-domain/private/frontend"
 MANIFEST = "platform-artifact.json"
+# Allow several 15 s refreshes on one forwarded Windows connection.
+KEEP_ALIVE_TIMEOUT_MS = "65000"
 
 
 class FrontendArtifactError(RuntimeError):
@@ -239,7 +241,7 @@ def main() -> int:
             raise FrontendArtifactError("Console loopback port is invalid")
         os.chdir(args.artifact)
         env = dict(os.environ, NODE_ENV="production", HOSTNAME="127.0.0.1", PORT=str(args.port), NEXT_TELEMETRY_DISABLED="1",
-                   NODE_OPTIONS="--max-old-space-size=2048")
+                   NODE_OPTIONS="--max-old-space-size=2048", KEEP_ALIVE_TIMEOUT=KEEP_ALIVE_TIMEOUT_MS)
         os.execve(node, [node, str(args.artifact / "server.js")], env)
     except (FrontendArtifactError, OSError, tarfile.TarError) as exc:
         print(f"Console frontend {args.action} failed: {exc}", file=__import__("sys").stderr)

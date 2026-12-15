@@ -128,6 +128,48 @@ class Checkpoint(unittest.TestCase):
             cmd.assert_not_called()
             self.assertNotIn("pending",state)
 
+    def test_notify_only_after_new_verified_deployment_and_matching_install(self):
+        state = dict(history={}, times={})
+        item = dict(id="primary", kind="after-deploy", at=100, deployment="active")
+        state["pending"] = item
+        with patch.object(b, "verify", side_effect=[None, RuntimeError("missing mirror")]), \
+             patch.object(b, "snapshots", return_value=[dict(original="primary", id="mirror")]):
+            with self.assertRaisesRegex(RuntimeError, "missing mirror"):
+                b.complete({}, item, state, self.root)
+        self.assertNotIn("last_verified_deployment", state)
+        with patch.object(b, "verify"), patch.object(b, "snapshots", return_value=[
+                dict(original="primary", id="mirror")]):
+            b.complete({}, item, state, self.root)
+        with patch.object(b, "HOME", self.root), patch.object(b, "run") as run:
+            unit = self.root / ".config/systemd/user/platform-dev-storage.service"
+            unit.parent.mkdir(parents=True)
+            unit.write_text("# Platform dev storage v1\n")
+            b.notify_storage(None, state)
+            unit.write_text("# Platform dev storage v2\n")
+            b.notify_storage("primary", state)
+            run.assert_not_called()
+            b.notify_storage(None, state)
+            run.assert_called_once_with("systemctl", "--user", "start", "--no-block",
+                                        unit.name, timeout=10)
+            run.side_effect = RuntimeError("unit unavailable")
+            with patch("sys.stderr", new_callable=io.StringIO) as report:
+                b.notify_storage(None, state)
+                self.assertIn("deferred", report.getvalue())
+            self.assertEqual(state["last_verified_deployment"], "primary")
+
+    def test_old_job_prefix_is_not_a_release(self):
+        scratch = self.root / "scratch"
+        scratch.mkdir(mode=0o700)
+        job = scratch / "job-abcdefgh"
+        job.mkdir()
+        (job / "data").write_text("unverified")
+        with patch.object(b, "healthy"), patch.object(b, "restic", side_effect=RuntimeError("stop")), \
+                patch("sys.stderr", new_callable=io.StringIO) as report:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                b.tick({}, {}, "tick")
+            self.assertIn("private review", report.getvalue())
+        self.assertEqual((job / "data").read_text(), "unverified")
+
     def test_hook(self):
         b.save(self.root/"config.json",dict(sources={"demo":"url"}))
         (self.root/"events").mkdir()

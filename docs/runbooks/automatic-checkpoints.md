@@ -62,6 +62,14 @@ A lock serializes all operations. Under normal operating conditions the targets 
   gives the completion hook two minutes to capture it. If that hook never
   completes, the timer takes over on its next eligible check. Direct external
   deployment and migration commands do not inherit Make hooks.
+- A newly verified after-deployment pair can notify the opt-in
+  [development storage service](dev-storage.md) once the backup lock is free.
+  Only that event can request automatic retirement of old Console builds.
+  The service never manages backup retention. A notification failure leaves
+  the verified backup intact. A pending mirror cannot trigger this operation.
+- The runner removes its own temporary exports on exit. Review interrupted
+  staging directories privately. They may contain plaintext recovery data.
+  Never release them to the development storage service.
 - For a coordinated merge, run the installed runner with `before-merge` once
   before the first PR, then `merge` after the final confirmed main update.
   For migrations outside Make use `before-deploy` and `after-deploy` around

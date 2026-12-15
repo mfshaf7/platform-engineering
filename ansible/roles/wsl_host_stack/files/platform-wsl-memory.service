@@ -1,0 +1,22 @@
+[Unit]
+Description=Restore WSL fragmentation protection after Docker Desktop starts
+ConditionVirtualization=wsl
+ConditionPathIsDirectory=/mnt/wsl/docker-desktop/shared-sockets
+After=systemd-sysctl.service platform-wsl-memory.path
+Wants=platform-wsl-memory.path
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/test -S /run/docker.sock
+ExecStart=/bin/sh -ec 'read -r value < /proc/sys/vm/compaction_proactiveness; if [ "$$value" = 0 ]; then /usr/sbin/sysctl -w vm.compaction_proactiveness=20; /usr/bin/grep -qx 20 /proc/sys/vm/compaction_proactiveness; fi'
+ExecStart=/bin/sh -ec 'read -r value < /proc/sys/vm/watermark_boost_factor; if [ "$$value" = 0 ]; then /usr/sbin/sysctl -w vm.watermark_boost_factor=15000; /usr/bin/grep -qx 15000 /proc/sys/vm/watermark_boost_factor; fi'
+TimeoutStartSec=15
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

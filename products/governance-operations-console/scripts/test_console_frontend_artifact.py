@@ -116,6 +116,21 @@ class FrontendArtifactTests(unittest.TestCase):
             self.assertFalse((artifact / ".git").exists())
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for real process-title readback")
+    def test_serve_sets_bounded_keep_alive_after_artifact_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.artifact(root)
+            args = ["frontend", "serve", "--artifact", str(root), "--revision", "a" * 40]
+            with (patch("sys.argv", args), patch.dict(os.environ, {"KEEP_ALIVE_TIMEOUT": "0"}),
+                  patch.object(frontend, "toolchain", return_value=("node", "npm", "v22.0.0")),
+                  patch.object(os, "chdir"), patch.object(os, "execve", side_effect=SystemExit) as run):
+                with self.assertRaises(SystemExit):
+                    frontend.main()
+                env = run.call_args.args[2]
+                self.assertEqual(env["KEEP_ALIVE_TIMEOUT"], "65000")
+                self.assertEqual(env["HOSTNAME"], "127.0.0.1")
+                self.assertEqual(env["PORT"], "3317")
+
     def test_status_uses_real_process_cwd_executable_and_environment_after_node_renames_argv(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); self.artifact(root)
@@ -124,7 +139,7 @@ class FrontendArtifactTests(unittest.TestCase):
             manifest["files"] = frontend.inventory(root)
             (root / frontend.MANIFEST).write_text(json.dumps(manifest))
             node = shutil.which("node")
-            env = dict(frontend.build_environment(), NODE_ENV="production", HOSTNAME="127.0.0.1", PORT="3317", NODE_OPTIONS="--max-old-space-size=2048")
+            env = dict(frontend.build_environment(), NODE_ENV="production", HOSTNAME="127.0.0.1", PORT="3317", NODE_OPTIONS="--max-old-space-size=2048", KEEP_ALIVE_TIMEOUT="65000")
             process = subprocess.Popen([node, str(root / "server.js")], cwd=root, env=env)
             try:
                 time.sleep(0.15)
@@ -132,6 +147,9 @@ class FrontendArtifactTests(unittest.TestCase):
                 def response(args, **kwargs):
                     return subprocess.CompletedProcess([], 0, stdout=str(process.pid)) if "--value" in args else reply
                 with patch.object(activation, "run", side_effect=response), patch.object(activation, "console_source_revision", return_value="a"*40), patch.object(frontend, "toolchain", return_value=(node, "npm", "v22.0.0")), patch.object(frontend, "artifact_path", return_value=root):
+                    with patch.object(frontend, "KEEP_ALIVE_TIMEOUT_MS", "5000"):
+                        with self.assertRaises(activation.ActivationError):
+                            activation.frontend_runtime_status({"console": {"port": 3317}})
                     self.assertEqual(activation.frontend_runtime_status({"console": {"port": 3317}})["mode"], "standalone")
                     with self.assertRaises(activation.ActivationError):
                         activation.frontend_runtime_status({"console": {"port": 4317}})

@@ -20,3 +20,5 @@ openclaw_host_runtime_required_paths:
   - "{{ openclaw_stage_host_bridge_config_path }}"
   - "{{ openclaw_stage_openclaw_config_path }}"
   - "{{ openclaw_host_bridge_node_binary }}"
+# Opt in only on a workstation using Docker Desktop's shared WSL kernel.
+platform_wsl_memory_protection: false

@@ -1618,3 +1618,23 @@ The first successful scheduled renewal followed about 22 seconds later.
 A manual cache release occurred during service composition. These timings
 describe one observed boot. Recheck actual timing, memory, early connections
 and duplicate scans on a fresh login after installing the revised units.
+
+### Console connection reuse on Windows
+
+The standalone launcher gives the loopback HTTP server a 65-second idle
+timeout. This allows multiple 15-second status checks over one connection.
+The launcher sets the value only for its server process. Session expiry,
+identity checks, request deadlines, cache rules, polling cadence and the
+loopback address stay unchanged. The server still checks each request.
+
+After activation confirm `Keep-Alive: timeout=65` using an HTTP/1.1 GET to
+`http://127.0.0.1:3317/api/console/capabilities`. Repeat through one Windows
+client with pooling enabled at 15-second intervals. Check the return status,
+live mode and whether the client reuses its local TCP port. An idle browser
+alone cannot prove reuse. Check that unused connections expire and that the
+managed frontend still passes process and artifact verification. Roll back
+through the previous reviewed Platform and Security pair if required.
+
+The separate [WSL memory check](../../../docs/runbooks/bootstrap-wsl-distro.md#docker-desktop-and-wsl-memory-fragmentation)
+addresses contiguous allocation pressure on the host. Longer HTTP reuse
+reduces new Windows connections without eliminating kernel allocation risks.

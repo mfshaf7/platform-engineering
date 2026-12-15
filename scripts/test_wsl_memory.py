@@ -35,6 +35,22 @@ class WslMemoryTests(unittest.TestCase):
             sock.bind(target)
             subprocess.run([check, flag, target], check=True)
 
+    def test_read_complete_kernel_values_without_writes(self):
+        # A procfs sysctl can return EOF after the first single-byte read.
+        # Regular files cannot reproduce that behavior. Run only the reader.
+        commands = [shlex.split(line.split("=", 1)[1]) for line in SERVICE.read_text().splitlines()
+                    if line.startswith("ExecStart=")]
+        self.assertEqual(len(commands), 2)
+        for command, key in zip(commands, ("compaction_proactiveness", "watermark_boost_factor")):
+            path = Path("/proc/sys/vm") / key
+            if not path.exists():
+                self.skipTest(f"kernel does not expose {path}")
+            shell, flags, script = command
+            reader = script.split(";", 1)[0].replace("$$", "$")
+            self.assertNotIn("sysctl", reader)
+            actual = subprocess.check_output([shell, flags, reader + '; echo "$value"'], text=True)
+            self.assertEqual(actual.strip(), path.read_text().strip())
+
     def test_only_zero_values_change_and_repeat_is_idle(self):
         commands = [shlex.split(line.split("=", 1)[1]) for line in SERVICE.read_text().splitlines()
                     if line.startswith("ExecStart=")]

@@ -42,6 +42,12 @@ Local comparison used a verified standalone artifact. Six Windows requests
 at 15-second intervals returned live responses on one connection. The old
 server closed after six idle seconds.
 
+The first installed check exposed a short read. The shell read one byte
+from a kernel file and exited before checking either setting. The corrected
+unit reads each value in full. The regression test failed with the original
+command and passed against both real kernel files without writing to them.
+The isolated tests still cover zero, nonzero and repeated checks.
+
 ## Follow-Up
 
 Check post-install behavior separately,

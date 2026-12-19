@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 import fcntl
 import hashlib
@@ -40,6 +41,7 @@ import console_durable_composition as durable_composition
 import console_artifact_recovery as artifact_recovery
 import console_instance_records as instance_records
 import console_startup_log as startup_log
+import console_scheduled_release as scheduled_release
 
 
 PRODUCT_ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +74,7 @@ REPOSITORY_STATE_ROOT = STATE_ROOT / "oos-repository-custody"
 REPOSITORY_PROVISIONING_RECEIPT = RECEIPT_ROOT / "repository-provisioning-deliver.json"
 REPOSITORY_PROVISIONING_REVOKE_RECEIPT = RECEIPT_ROOT / "repository-provisioning-revoke.json"
 REPO_PATH_OVERRIDES: dict[str, Path] = {}
+_CREDENTIAL_WORKSPACE = ContextVar("credential_workspace", default=None)
 OPERATING_PROOF_LOCK_PATH = STATE_ROOT / "verify-operating.lock"
 RECORD_AUTHORITY_ROOT = STATE_ROOT / "record-authority"
 INTAKE_OWNER_SOURCE_ROOT = STATE_ROOT / "intake-owner-sources"
@@ -136,6 +139,8 @@ def selected_repo_paths() -> dict[str, Path]:
 
 def persistent_platform_source() -> Path:
     """Prefer surviving merged source only when it is the identical clean tree."""
+    if REPO_ROOT.parent == STATE_ROOT / "scheduled":
+        return REPO_ROOT
     main = WORKSPACE_ROOT / "platform-engineering"
     if main.resolve() == REPO_ROOT.resolve() or not main.is_dir() or not REPO_ROOT.is_dir():
         return REPO_ROOT
@@ -346,7 +351,7 @@ def _git_file(repo: Path, revision: str, path: str) -> str:
 def security_acceptance_anchor(repo: Path, current: str, paths: list[str]) -> str:
     """Bind current decision content, not unrelated generated-index commits.
 
-    Callers still read and validate the decision at clean current origin/main;
+    Callers read and validate the committed decision at current origin/main.
     a changed/revoked decision or relevant review advances this exact anchor.
     """
     value = run(["git", "-C", str(repo), "log", "-1", "--format=%H", current,
@@ -356,16 +361,26 @@ def security_acceptance_anchor(repo: Path, current: str, paths: list[str]) -> st
     return value
 
 
-def resolve_security_decision(policy: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def security_authority(repo: Path, *, installed: bool) -> str:
+    # The last fetched Security main is authoritative. Never read a draft or
+    # silently fall back to the activation copy if that reference disappears.
+    remote = run(["git", "-C", str(repo), "rev-parse", "refs/remotes/origin/main"], check=False)
+    revision = remote.stdout.strip()
+    if remote.returncode or not re_full_commit(revision):
+        raise RuntimeError("Security origin/main is unavailable")
+    if not installed:
+        if run(["git", "-C", str(repo), "status", "--porcelain"]).stdout.strip():
+            raise RuntimeError("Security authority must be clean before activation")
+        branch = run(["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"], check=False)
+        if branch.returncode or branch.stdout.strip() != "main" or git_head("security-architecture") != revision:
+            raise RuntimeError("Security decision must come from current clean origin/main")
+    return revision
+
+
+def resolve_security_decision(policy: dict[str, Any], *, installed: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     security = policy["security"]
     security_repo = repo_path(security["owner_repo"])
-    security_revision = git_head(security["owner_repo"])
-    if run(["git", "-C", str(security_repo), "status", "--porcelain"]).stdout.strip():
-        raise RuntimeError("Security authority must be clean before activation")
-    branch = run(["git", "-C", str(security_repo), "symbolic-ref", "--short", "HEAD"], check=False)
-    remote = run(["git", "-C", str(security_repo), "rev-parse", "refs/remotes/origin/main"], check=False)
-    if branch.returncode or branch.stdout.strip() != "main" or remote.returncode or remote.stdout.strip() != security_revision:
-        raise RuntimeError("Security decision must come from current clean origin/main")
+    security_revision = security_authority(security_repo, installed=installed)
     try:
         decision = yaml.safe_load(_git_file(security_repo, security_revision, security["decision_ref"]))
         review = _git_file(security_repo, security_revision, security["review_ref"])
@@ -411,6 +426,11 @@ def resolve_security_decision(policy: dict[str, Any]) -> tuple[dict[str, Any], d
                     raise RuntimeError("platform-engineering is not the exact Security-reviewed source tree or receipted policy-only descendant")
             if run(["git", "-C", str(repo_path(name)), "status", "--porcelain"]).stdout.strip():
                 raise RuntimeError("platform-engineering must be clean before activation")
+        elif installed:
+            # The release carries the reviewed revision. Draft HEAD, index
+            # and working files cannot authorize or invalidate that revision.
+            if run(["git", "-C", str(repo_path(name)), "cat-file", "-t", revision], check=False).stdout.strip() != "commit":
+                raise RuntimeError(f"{name} reviewed commit is unavailable")
         else:
             require_clean_exact_source(name, revision)
     required_review_tokens = [
@@ -664,13 +684,18 @@ def write_resolved_policies(policy: dict[str, Any], activation: dict[str, Any]) 
         path.chmod(0o600)
 
 
+def private_runtime_file(path: Path) -> bool:
+    return (path.is_file() and path.resolve() == path and path.stat().st_uid == os.geteuid()
+            and not path.stat().st_mode & 0o077)
+
+
 def require_materialized_policy(policy: dict[str, Any], activation: dict[str, Any]) -> None:
     expected = (
         yaml.safe_dump(policy, sort_keys=True),
         yaml.safe_dump(activation, sort_keys=True),
     )
     paths = (RESOLVED_POLICY_PATH, RESOLVED_ACTIVATION_POLICY_PATH)
-    if any(not path.is_file() for path in paths) or tuple(
+    if any(not private_runtime_file(path) for path in paths) or tuple(
         path.read_text(encoding="utf-8") for path in paths
     ) != expected:
         raise RuntimeError("the active runtime does not match the current Security decision; restart or activate it")
@@ -894,9 +919,13 @@ def vault_private_key(vault: dict[str, Any]) -> Path:
     return path
 
 
+def credential_workspace() -> Path:
+    return _CREDENTIAL_WORKSPACE.get() or WORKSPACE_ROOT
+
+
 def workflow_credential_manager(policy: dict[str, Any]) -> workflow_credentials.Credentials:
     return workflow_credentials.Credentials(
-        repo_root=REPO_ROOT, workspace_root=WORKSPACE_ROOT,
+        repo_root=REPO_ROOT, workspace_root=credential_workspace(),
         session_manifest=dev_integration_session_manifest(policy), run=run,
         private_key=vault_private_key,
         readiness_revision=policy["security"]["reviewed_revisions"].get("workspace-governance-control-fabric"),
@@ -926,7 +955,7 @@ def repository_identity_command(
     if action in {"deliver", "revoke"}:
         command.extend([
             "--session-manifest", str(dev_integration_session_manifest(policy)),
-            "--workspace-root", str(WORKSPACE_ROOT),
+            "--workspace-root", str(credential_workspace()),
         ])
     return command
 
@@ -937,7 +966,7 @@ def renew_workflow_credentials(policy, delivered, *, force=None):
     Reader failure stays local to that optional connection. It never prevents
     maintenance of the five existing identities or chooses a broader scope.
     """
-    reader = repository_reader.Reader(repo_root=REPO_ROOT, workspace_root=WORKSPACE_ROOT,
+    reader = repository_reader.Reader(repo_root=REPO_ROOT, workspace_root=credential_workspace(),
         state_root=STATE_ROOT, session_manifest=dev_integration_session_manifest(policy),
         run=run, private_key=vault_private_key)
     connection_path = STATE_ROOT / "private/repository-connections.json"
@@ -1032,24 +1061,26 @@ def revoke_repository_provisioning_identity(policy: dict[str, Any]) -> None:
     ))
 
 
-def write_repository_refresh_units(policy=None) -> None:
+def write_repository_refresh_units(policy) -> Path:
     """Reuse the local runtime's systemd lifecycle for purpose-bound renewal."""
     UNIT_ROOT.mkdir(parents=True, exist_ok=True)
-    runtime_repo = repo_path("platform-engineering")
+    runtime_repo = scheduled_release.install(repo_path("platform-engineering"), STATE_ROOT, policy["security"])
     python = shutil.which("python3")
     if not python:
         raise RuntimeError("python3 is unavailable for repository credential renewal")
+    from dev_integration_auto_resume import _systemd_quote, _systemd_path_value
+    command = scheduled_release.command(python, runtime_repo, "refresh-credentials")
     service = f"""[Unit]
 Description=Renew Governance Console admitted workflow credentials
-After=network.target {composition_supervisor_unit(policy or validate_policy())}
+After=network.target {composition_supervisor_unit(policy)}
 ConditionPathExists={STATE_ROOT / 'active.json'}
 
 [Service]
 Type=oneshot
 SuccessExitStatus=75
 Environment=GOMAXPROCS=2
-WorkingDirectory={runtime_repo}
-ExecStart={python} {runtime_repo / 'products/governance-operations-console/scripts/console_complete_runtime.py'} refresh-credentials
+WorkingDirectory={_systemd_path_value(runtime_repo)}
+ExecStart={' '.join(_systemd_quote(value) for value in command)}
 TimeoutStartSec=900
 NoNewPrivileges=true
 PrivateTmp=true
@@ -1065,21 +1096,37 @@ Unit={REPOSITORY_REFRESH_SERVICE}
 [Install]
 WantedBy=timers.target
 """
+    if any((UNIT_ROOT / unit).is_symlink() for unit in (REPOSITORY_REFRESH_SERVICE, REPOSITORY_REFRESH_TIMER)):
+        raise RuntimeError("Credential maintenance unit path is unsafe")
     (UNIT_ROOT / REPOSITORY_REFRESH_SERVICE).write_text(service, encoding="utf-8")
     (UNIT_ROOT / REPOSITORY_REFRESH_TIMER).write_text(timer, encoding="utf-8")
     run(["systemctl", "--user", "daemon-reload"])
     run(["systemctl", "--user", "enable", "--now", REPOSITORY_REFRESH_TIMER])
+    return runtime_repo
+
+
+def resolve_maintenance(policy: dict[str, Any]) -> dict[str, Any]:
+    installed = REPO_ROOT.parent == STATE_ROOT / "scheduled"
+    if installed and (REPO_PATH_OVERRIDES or Path(policy["workspace_root"]) != WORKSPACE_ROOT
+                      or Path(policy["runtime_state_root"]) != STATE_ROOT):
+        raise RuntimeError("Installed maintenance cannot change runtime or authority paths")
+    resolved, activation = resolve_security_decision(policy, installed=installed)
+    require_materialized_policy(resolved, activation)
+    require_activation_allowed(resolved)
+    security = resolved["security"]
+    if (Path(resolved["runtime_state_root"]) != STATE_ROOT or not private_runtime_file(STATE_ROOT / "active.json")
+            or not provider.activation_is_current(resolved, security["platform_revision"])):
+        raise RuntimeError("scheduled maintenance runtime binding is stale")
+    return resolved
 
 
 def refresh_repository_credentials(policy: dict[str, Any], *, force: bool = False, scheduled: bool = False) -> Path:
-    policy, activation = resolve_security_decision(policy)
-    # After= orders jobs, including failed jobs. In the gap before a retry
-    # active.json can still describe yesterday's healthy composition. Keep
-    # the existing latched recovery path accessible after a terminal failure.
-    if scheduled and not core_online(policy) and artifact_recovery.journal(STATE_ROOT)["state"] != "operator-required":
+    policy = resolve_maintenance(policy)
+    # After= orders jobs, including failed ones. A latched repair may run
+    # before readiness, but it must never authorize credentials by itself.
+    ready = core_online(policy)
+    if scheduled and not ready and artifact_recovery.journal(STATE_ROOT)["state"] != "operator-required":
         raise LifecycleBusy("credential renewal deferred until Console startup succeeds")
-    require_materialized_policy(policy, activation)
-    require_activation_allowed(policy)
     try:
         recovery_requested = artifact_recovery.maintenance(STATE_ROOT, run, composition_supervisor_unit(policy),
             revision=policy['security']['reviewed_revisions']['governance-operations-console'])
@@ -1091,18 +1138,19 @@ def refresh_repository_credentials(policy: dict[str, Any], *, force: bool = Fals
         raise
     if recovery_requested:
         return receipt('artifact-recovery', policy, {'state': 'resume-requested', 'owner_data_preserved': True})
+    if scheduled and not ready:
+        raise LifecycleBusy("credential renewal deferred until Console recovery succeeds")
+    with scheduled_release.profile_workspace(WORKSPACE_ROOT, policy["security"]["reviewed_revisions"]) as workspace:
+        token = _CREDENTIAL_WORKSPACE.set(workspace)
+        try:
+            return maintain_credentials(policy, force=force)
+        finally:
+            _CREDENTIAL_WORKSPACE.reset(token)
+
+
+def maintain_credentials(policy: dict[str, Any], *, force: bool) -> Path:
     if model_management.enabled(policy):
         model_management.renew_account_lease(state_root=STATE_ROOT, run=run)
-    try:
-        marker = json.loads((STATE_ROOT / "active.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise RuntimeError("repository renewal requires the active reviewed runtime") from None
-    if (
-        not isinstance(marker, dict)
-        or marker.get("security_decision_digest") != policy["security"]["decision_digest"]
-        or marker.get("platform_tree") != policy["security"]["platform_tree"]
-    ):
-        raise RuntimeError("repository renewal runtime binding is stale")
     record_failure = False
     try:
         records = refresh_record_authorities(policy)
@@ -2056,9 +2104,9 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
     artifact_recovery.confirmed(STATE_ROOT)
     write_active_marker(policy)
     refresh_stale_provider(policy)
-    write_repository_refresh_units(policy)
+    installed_repo = write_repository_refresh_units(policy)
     if observation_refresh.enabled(policy):
-        observation_refresh.install(repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
+        observation_refresh.install(repo_root=installed_repo, state_root=STATE_ROOT,
             unit_root=UNIT_ROOT, run=run)
     journal.phase("readiness")
     # Frontend preparation, artifact confirmation and provider reconciliation
@@ -2069,6 +2117,7 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
     receipt('artifact-recovery', policy, {**artifact_recovery.journal(STATE_ROOT),
         'state': 'healthy', 'checked_images': integrity['checked_images'], 'owner_data_preserved': True})
     journal.finish("ready", revision=policy["security"]["reviewed_revisions"]["governance-operations-console"])
+    scheduled_release.retire_previous(STATE_ROOT, installed_repo)
     return result
 
 
@@ -2231,13 +2280,14 @@ def restart_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) -> 
     journal.phase("frontend")
     run(cross_domain_command("restart"))
     write_active_marker(policy)
-    write_repository_refresh_units(policy)
+    installed_repo = write_repository_refresh_units(policy)
     if observation_refresh.enabled(policy):
-        observation_refresh.install(repo_root=repo_path("platform-engineering"), state_root=STATE_ROOT,
+        observation_refresh.install(repo_root=installed_repo, state_root=STATE_ROOT,
             unit_root=UNIT_ROOT, run=run)
     journal.phase("readiness")
     result = status(policy, action="restart")
     journal.finish("ready", revision=policy["security"]["reviewed_revisions"]["governance-operations-console"])
+    scheduled_release.retire_previous(STATE_ROOT, installed_repo)
     return result
 
 
@@ -2515,9 +2565,7 @@ def refresh_provider_health(policy: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def refresh_observations(policy: dict[str, Any]) -> Path:
-    policy, activation = resolve_security_decision(policy)
-    require_materialized_policy(policy, activation)
-    require_activation_allowed(policy)
+    policy = resolve_maintenance(policy)
     if not observation_refresh.enabled(policy) or not (STATE_ROOT / "active.json").is_file():
         raise RuntimeError("Runtime observation refresh requires the accepted active composition.")
     # The collector owns its own nonblocking lock. Credential renewal and
@@ -2592,7 +2640,7 @@ def main() -> int:
     except artifact_recovery.RecoveryError as exc:
         print(f"complete Console runtime {args.action} requires operator inspection: {exc}", file=sys.stderr)
         return 78  # retained supervisor must not repeat a latched artifact repair
-    except (RuntimeError, provider.ProviderError, workflow_credentials.CredentialError, workflow_credentials.IdentityError, record_authority.RecordAuthorityError, model_management.ModelCompositionError, profile_requests.ProfileCompositionError, observation_refresh.observations.ObservationError, durable_composition.DurableCompositionError) as exc:
+    except (RuntimeError, scheduled_release.ReleaseError, provider.ProviderError, workflow_credentials.CredentialError, workflow_credentials.IdentityError, record_authority.RecordAuthorityError, model_management.ModelCompositionError, profile_requests.ProfileCompositionError, observation_refresh.observations.ObservationError, durable_composition.DurableCompositionError) as exc:
         print(f"complete Console runtime {args.action} failed: {exc}", file=sys.stderr)
         return 1
 

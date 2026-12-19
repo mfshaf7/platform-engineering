@@ -132,7 +132,11 @@ detached helpers with the request controller. Uncached full operating proof
 also requires retained supervision. Rollback restores prior mounts and flags,
 removes that drop-in and preserves both owner data and the generic unit.
 
-Current clean Security source is always revalidated. Acceptance provenance
+Activation requires clean, reviewed source. Scheduled credential and observation
+checks use the [installed release](runbooks/operate-complete-runtime.md#how-scheduled-renewal-works)
+and revalidate the current committed Security decision from local
+`refs/remotes/origin/main`. Local branch selection and uncommitted edits
+cannot grant or withdraw scheduled authority. Acceptance provenance
 uses the last commit touching the relevant decision/review files, so unrelated
 generated index updates do not invalidate otherwise identical acceptance.
 Changed or revoked decisions do invalidate it.

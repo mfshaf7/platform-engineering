@@ -121,6 +121,12 @@ operator-private state. Use the top-level
 `make governance-console-complete-runtime ACTION=<action>` target and the
 complete-runtime runbook rather than calling either script directly.
 
+`console_scheduled_release.py` prepares and verifies the code used by
+the credential and observation timers. Activation installs the unit commands.
+Keep both timers on the same approved release. See the
+[operating diagram](../runbooks/operate-complete-runtime.md#how-scheduled-renewal-works)
+for the boundary between published approvals, live checks and local drafts.
+
 `console_record_authority.py` is an internal helper of that same lifecycle,
 not another operator command or daemon. It maintains only two fixed private
 record snapshots and expiring checkpoints while preserving reviewed control

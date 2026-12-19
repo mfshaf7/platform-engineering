@@ -26,27 +26,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class DevIntegrationRunnerTests(unittest.TestCase):
-    def test_console_model_management_composition(self) -> None:
-        for script in ("test_console_model_management.py", "test_console_complete_runtime.py", "test_console_cross_domain_activation.py"):
-            result = subprocess.run([sys.executable, str(REPO_ROOT / "products/governance-operations-console/scripts" / script)],
-                                    text=True, capture_output=True, check=False, timeout=120)
-            self.assertEqual(0, result.returncode, msg=f"{script}: {result.stdout}\n{result.stderr}")
-
-    def test_governance_console_runtime_and_product_health_contracts(self) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(
-                    REPO_ROOT
-                    / "products/governance-operations-console/scripts/test_console_runtime_observations.py"
-                ),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
+    def run_console_suite(self, script: str) -> None:
+        # Keep each suite isolated and surface its pass/skip counts in the parent log.
+        print(f"Running {script}", flush=True)
+        subprocess.run(
+            [sys.executable, str(REPO_ROOT / "products/governance-operations-console/scripts" / script)],
+            check=True,
             timeout=120,
         )
-        self.assertEqual(0, result.returncode, msg=f"{result.stdout}\n{result.stderr}")
+
+    def test_console_model_management_composition(self) -> None:
+        for script in ("test_console_model_management.py", "test_console_complete_runtime.py", "test_console_cross_domain_activation.py"):
+            self.run_console_suite(script)
+
+    def test_governance_console_runtime_and_product_health_contracts(self) -> None:
+        self.run_console_suite("test_console_runtime_observations.py")
 
     def test_owner_evidence_profile_covers_real_git_and_sandbox_runtime(self) -> None:
         profile = json.loads(

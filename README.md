@@ -294,6 +294,15 @@ into shared `docs/runbooks/` or `scripts/` unnoticed. It also validates the
 governance documentation, workflow docs, review surface, and the aggregate
 stage/prod environment-readiness contracts in non-failing `status` mode.
 
+Run `make validate OOS_REPO_ROOT=/path/to/operator-orchestration-service` for
+the same Python suites as the build workflow. The workflow supplies its locked
+service checkout. Make also checks private source access, repository accounts,
+startup diagnostics, model setup and OpenProject administration. The development
+suite already runs the Console runtime, model management, cross-domain activation
+and observation tests. Its child processes print their results, including
+skips. A skipped cluster or container check still needs its own environment.
+Keep the separate real Git and sandbox runs in the delivery evidence profile.
+
 `dev-integration` is the shared fast-iteration lane. It runs on local `k3s`,
 allows local branch or worktree inputs without PRs, and requires a governed
 handoff back into `stage` once the winning shape is ready.

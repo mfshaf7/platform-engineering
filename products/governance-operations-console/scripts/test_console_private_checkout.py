@@ -9,19 +9,19 @@ import subprocess
 import tempfile
 import unittest
 
-from test_console_private_source import PrivateSourceTests
+import test_console_private_source as source_tests
 from console_private_source import PrivateSourceError, authority_ref
 import console_private_checkout as checkout
 
 
 class PrivateCheckoutTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls): PrivateSourceTests.setUpClass.__func__(cls)
+    def setUpClass(cls): source_tests.PrivateSourceTests.setUpClass.__func__(cls)
     @classmethod
-    def tearDownClass(cls): PrivateSourceTests.tearDownClass.__func__(cls)
+    def tearDownClass(cls): source_tests.PrivateSourceTests.tearDownClass.__func__(cls)
 
     def setUp(self):
-        PrivateSourceTests.setUp(self)
+        source_tests.PrivateSourceTests.setUp(self)
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         self.workspace = root / "workspace"; self.workspace.mkdir()

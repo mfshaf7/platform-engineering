@@ -48,54 +48,6 @@ jobs:
           git -C /tmp/operator-orchestration-service fetch --depth=1 origin "${blocker_commit}" "${model_profile_commit}"
           git -C /tmp/operator-orchestration-service checkout --detach "${model_profile_commit}"
 
-      - name: Validate platform repo structure
-        run: python scripts/validate_repo_structure.py
-
-      - name: Validate repository provider identity
-        run: |
-          python scripts/repository_provider_identity.py validate
-          python scripts/test_dev_storage.py
-          python scripts/test_repository_provider_identity.py
-          python scripts/test_repository_provider_account.py
-          python scripts/repository_provisioning_identity.py validate
-          python scripts/test_repository_provisioning_identity.py
-          python scripts/repository_lifecycle_identity.py validate
-          python scripts/test_repository_lifecycle_identity.py
-          python scripts/workspace_intake_identity.py validate
-          python scripts/test_workspace_intake_identity.py
-
-      - name: Validate Console reader credential maintenance
-        run: |
-          python products/governance-operations-console/scripts/test_console_repository_reader.py
-          python products/governance-operations-console/scripts/test_console_repository_connections.py
-          python products/governance-operations-console/scripts/test_console_complete_runtime.py
-
-      - name: Validate governance docs
-        run: python scripts/validate_governance_docs.py
-
-      - name: Validate governed AI model profiles
-        run: |
-          python scripts/validate_ai_model_profiles.py
-          python scripts/test_ai_model_profiles.py
-          python scripts/model_profile_lifecycle.py --oos-repo-root /tmp/operator-orchestration-service validate
-          OOS_REPO_ROOT=/tmp/operator-orchestration-service python scripts/test_model_profile_lifecycle.py
-          OOS_REPO_ROOT=/tmp/operator-orchestration-service python products/governance-operations-console/scripts/test_console_model_profiles.py
-          python scripts/test_governed_ai_gateway_policy.py
-          python scripts/test_governed_ai_gateway_runtime.py
-          python scripts/test_governed_ai_ollama_adapter.py
-          python scripts/test_dev_integration.py
-          python scripts/test_dev_integration_compositions.py
-          python scripts/test_dev_integration_host_services.py
-
-      - name: Validate operational docs
-        run: python scripts/validate_operational_docs.py
-
-      - name: Lint gateway chart
-        run: helm lint charts/openclaw-gateway
-
-      - name: Lint platform version chart
-        run: helm lint charts/platform-version
-
       - name: Render prod gateway chart
         run: helm template openclaw-gateway charts/openclaw-gateway -f environments/prod/values/openclaw-gateway.yaml >/tmp/openclaw-gateway-prod.yaml
 
@@ -114,13 +66,7 @@ jobs:
       - name: Validate prod environment contract
         run: python products/openclaw/scripts/gateway_release.py validate prod
 
-      - name: Validate Terraform formatting
-        run: terraform -chdir=terraform/environments/prod fmt -check
-
-      - name: Validate Terraform configuration
-        run: terraform -chdir=terraform/environments/prod init -backend=false && terraform -chdir=terraform/environments/prod validate
-
-      - name: Validate Makefile entrypoint
+      - name: Validate Platform, including all Python suites
         run: OOS_REPO_ROOT=/tmp/operator-orchestration-service make validate
 
   publish-metadata:

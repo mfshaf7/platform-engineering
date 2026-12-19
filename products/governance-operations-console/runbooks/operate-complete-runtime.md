@@ -904,10 +904,11 @@ Qualify the actual Prototype profile/readback and Console authoring route during
 the final operating witness. A healthy Delivery profile alone does not prove
 Prototype readiness, nor does Prototype become mandatory for every project.
 
-Security acceptance still reads and validates current clean Security `main`.
-Its stable provenance anchor is the last commit touching the four relevant
-decision/review files, not an unrelated generated-index commit. Changed or
-revoked decisions change the anchor; no cached acceptance can override them.
+Activation still validates clean Security `main` against `origin/main`.
+The timers read the last fetched Security `origin/main` directly. The last
+commit touching the relevant decision and review files anchors acceptance.
+An unrelated generated-index update leaves the anchor intact. A changed or
+revoked decision invalidates the installed authority.
 
 The timer requires the active-runtime marker and uses the lifecycle lock
 without waiting. Activation, restart, proof, and rollback therefore cannot race
@@ -1379,6 +1380,105 @@ Do not generate another inference merely because the caller lost its reply.
 Completed and unconfirmed original records remain private recovery evidence;
 normal source activation does not silently apply or reinterpret them.
 
+
+## How scheduled renewal works
+
+A saved draft must never decide whether a running Console keeps its access.
+Previously both timers repeated the deployment checks. An untracked document
+could stop renewal before GitHub received a request. The timers also loaded
+Python directly from the editable Platform folder. The release now supplies
+their code and the reviewed versions of the two routing files.
+
+```mermaid
+flowchart TB
+  subgraph Deploy["When an operator activates or restarts a release"]
+    A["Check all seven source revisions, clean checkouts and Security approval"]
+    B["Start the reviewed services and save the active release and both policies"]
+    C["Install private Platform code and bind both timers to it"]
+    A --> B --> C
+  end
+  subgraph Monitor["At each scheduled check"]
+    D["Check the launcher, files, revision and tree"]
+    E["Read the committed Security decision and compare both policies and the active release"]
+    F{"Which timer?"}
+    D --> E --> F
+  end
+  C --> D
+  G["Last fetched Security approval"] --> E
+  F -->|Credentials| H["Check lifecycle lock, boot readiness and recovery status"]
+  H --> I["Verify published profile admission and approved target"]
+  I --> J["Check live sessions, identity bindings and expiry"]
+  J --> K["Renew due access and verify consumption"]
+  F -->|Health| L["Read current workloads and publish dated observations"]
+  D -->|Changed files| M["Stop the affected job and report why"]
+  E -->|Missing, revoked or stale| M
+  H -->|Busy or starting| N["Retry on the next tick"]
+  I -->|Suspended or changed| M
+  J -->|Wrong target| M
+  O["Unpublished edits"] -.->|Blocks new activation| A
+```
+
+### What the timers trust
+
+- **Code.** Activation installs one private Git copy in
+  `scheduled/<platform-revision>` under the complete runtime state directory.
+  No remote or shared object directory is required for this copy. Each user
+  unit pins the launcher checksum, revision, tree and file digest. Python
+  runs in isolated mode. It verifies the copy before importing Console code.
+  After readiness, the runtime keeps the current and one previous copy.
+  It preserves unexpected edits for inspection.
+- **Approval.** The decision must still accept this exact composition.
+  The timers read committed objects from the local Security
+  `refs/remotes/origin/main` and compare the decision, review history,
+  approved owner revisions, installed policies and active marker. A fetch
+  makes a remote change visible. No timer polls GitHub for every source
+  revision. A revocation that has yet to reach the installation is invisible.
+  Keep the existing update and revocation procedures in place.
+- **Destination.** Before credential maintenance, read the approved
+  `accepted-idea-delivery` entry and broker profile by commit. Compare
+  them with the last fetched published definitions. A temporary private
+  directory supplies just those files and points to the live runner sessions.
+  Keep the checks on the actual cluster, namespace, existing Secrets,
+  permissions, provider response and consumption. Canonical record freshness
+  stays independent. Failure there withholds writes while credential checks
+  continue.
+- **Timing.** The credential job takes the existing lifecycle lock without
+  waiting. A busy lifecycle defers the run. A recovery latch can request
+  supervised repair before core readiness. It cannot renew access on its own.
+  The health job uses its own collector lock. Its observations expire if
+  collection fails. Manual activation, restart and forced verification still
+  require reviewed source. Use a separate worktree for development.
+
+### Check or recover a scheduled job
+
+Inspect the last result of each service as well as its timer. An inactive
+oneshot service between runs is normal. A successful timer start alone says
+nothing about credential consumption.
+
+```bash
+systemctl --user list-timers governance-console-repository-credentials.timer governance-console-observations.timer
+systemctl --user show governance-console-repository-credentials.service governance-console-observations.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp
+journalctl --user -b -u governance-console-repository-credentials.service -u governance-console-observations.service -n 40
+```
+
+Compare the latest private `*-refresh-credentials.json` receipt with the
+active decision. Look for current credentials, authenticated consumption
+for the five workflows, the selected reader and the state of any optional
+connections. An empty `refreshed` list is expected while credentials are
+current. Check timestamps on the runtime and product health projections too.
+Keep these files local.
+
+| Symptom | Next action |
+| --- | --- |
+| Lifecycle busy or startup pending | Wait for the next tick. Inspect startup and retained recovery if the condition persists. |
+| Changed installed files | Preserve the affected directory for investigation. Under a stopped timer and idle lifecycle, move only the damaged private copy aside. Reactivate the same accepted release through the existing command. |
+| Missing object, changed approval or suspended profile | Check the published decision and profile with their owners. Restore missing approved objects or complete an approved release. Never rewind the Security reference or edit the active marker to force renewal. |
+| Provider failure after checks pass | Follow the existing account or identity recovery procedure below. Inspect consumption before requesting another token. |
+
+For rollback use the same complete-runtime rollback procedure. It stops the
+timers before revoking access. Reactivate a previously reviewed release only
+with a current matching Security decision. The private copies are rebuildable
+from approved source. They confer no authority by themselves.
 
 ## Credential renewal and active requests
 

@@ -16,7 +16,7 @@ import threading
 import test_console_observation_refresh as observation_tests
 from test_console_backend_connection import BackendConnectionTests
 from datetime import timedelta
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import unittest
 import uuid
 from unittest.mock import patch
@@ -249,9 +249,9 @@ class CompleteRuntimeTests(unittest.TestCase):
         policy = self.accepted_policy()
         with (tempfile.TemporaryDirectory() as root,
               patch.object(runtime, "STATE_ROOT", Path(root)),
-              patch.object(runtime, "resolve_security_decision", return_value=(policy, {})),
-              patch.object(runtime, "require_materialized_policy"),
-              patch.object(runtime, "require_activation_allowed"),
+              patch.object(runtime, "resolve_maintenance", return_value=policy),
+              patch.object(runtime.scheduled_release, "profile_workspace", return_value=nullcontext(Path(root))),
+
               patch.object(runtime.artifact_recovery, "journal", return_value={"state": "healthy"}) as journal,
               patch.object(runtime.artifact_recovery, "maintenance", return_value=True) as maintenance,
               patch.object(runtime, "receipt")):
@@ -271,6 +271,11 @@ class CompleteRuntimeTests(unittest.TestCase):
             journal.return_value = {"state": "operator-required"}
             runtime.refresh_repository_credentials(policy, scheduled=True)
             self.assertEqual(maintenance.call_count, 2)
+            maintenance.return_value = False
+            with patch.object(runtime, "maintain_credentials") as renew:
+                with self.assertRaises(runtime.LifecycleBusy):
+                    runtime.refresh_repository_credentials(policy, scheduled=True)
+                renew.assert_not_called()
 
     def test_dependency_failure_is_bounded_and_does_not_emit_raw_errors(self):
         with (patch.object(runtime.shutil, "which", side_effect=lambda name, **kw: "/controlled/" + name),
@@ -444,6 +449,7 @@ class CompleteRuntimeTests(unittest.TestCase):
                     events.append(_name)
                     if _name == 'write_repository_refresh_units':
                         clock['now'] += finishing_seconds
+                        return root / 'scheduled' / ('a' * 40)
                 stack.enter_context(patch.object(runtime.artifact_recovery, 'confirmed', side_effect=confirmed))
                 for name in ignored: stack.enter_context(patch.object(runtime, name))
                 stack.enter_context(patch.object(runtime, 'run', side_effect=run))
@@ -965,6 +971,70 @@ class CompleteRuntimeTests(unittest.TestCase):
                 catalog = runtime.provider.capability_catalog(resolved, merged, activated=True)
                 with patch.object(runtime, "credential", return_value="synthetic"), patch.object(runtime, "provider_catalog", return_value=catalog):
                     self.assertEqual(runtime.require_current_provider(resolved), catalog)
+                # Runtime maintenance reads committed evidence even if each primary
+                # checkout has local edits and a developer switches branches.
+                runtime.write_active_marker(resolved)
+                with (patch.object(runtime, "RESOLVED_POLICY_PATH", runtime.STATE_ROOT / "provider.yaml"),
+                      patch.object(runtime, "RESOLVED_ACTIVATION_POLICY_PATH", runtime.STATE_ROOT / "activation.yaml"),
+                      patch.object(runtime, "PRIVATE_ROOT", runtime.STATE_ROOT / "private"),
+                      patch.object(runtime.provider, "git_tree", return_value=tree),
+                      patch.object(runtime.provider.model_profiles, "admitted_policy_source", return_value=False)):
+                    installed = runtime.scheduled_release.install(main, runtime.STATE_ROOT, resolved["security"])
+                    policy["workspace_root"] = resolved["workspace_root"] = str(workspace)
+                    runtime.write_resolved_policies(resolved, activation)
+                    for folder in [workspace / name for name in revisions] + [authority]:
+                        (folder / "unpublished").write_text("keep")
+                    broker = workspace / "operator-orchestration-service"
+                    (broker / "contracts/repository-custody/manifest.json").write_text("invalid draft")
+                    decision_file = authority / security["decision_ref"]
+                    decision_file.write_text("unpublished draft")
+                    with self.assertRaisesRegex(runtime.RuntimeError, "must be clean"):
+                        runtime.resolve_security_decision(policy)
+                    with patch.object(runtime, "REPO_ROOT", installed):
+                        self.assertEqual(runtime.resolve_maintenance(policy), resolved)
+                        with (patch.object(runtime, "maintain_credentials", return_value=workspace) as maintain,
+                              patch.object(runtime.scheduled_release, "profile_workspace", return_value=nullcontext(workspace)),
+                              patch.object(runtime, "core_online", return_value=True)):
+                            self.assertEqual(runtime.refresh_repository_credentials(policy, scheduled=True), workspace)
+                            maintain.assert_called_once_with(resolved, force=False)
+                        with (patch.object(runtime.observation_refresh, "refresh") as refresh,
+                              patch.object(runtime, "refresh_provider_health")):
+                            runtime.refresh_observations(policy)
+                            refresh.assert_called_once()
+                        active = runtime.STATE_ROOT / "active.json"
+                        original = active.read_bytes()
+                        with (patch.object(runtime.model_management, "renew_account_lease") as account,
+                              patch.object(runtime, "deliver_repository_provisioning_identity") as deliver):
+                            for field in ("security_decision_uri", "security_decision_digest",
+                                          "platform_tree", "platform_revision", "activated_at"):
+                                active.write_text(json.dumps({**json.loads(original), field: "stale"}))
+                                with self.assertRaisesRegex(runtime.RuntimeError, "binding is stale"):
+                                    runtime.refresh_repository_credentials(policy, force=True)
+                            active.write_bytes(original)
+                            current = runtime.RESOLVED_POLICY_PATH.read_bytes()
+                            runtime.RESOLVED_POLICY_PATH.write_text("replaced")
+                            with self.assertRaisesRegex(runtime.RuntimeError, "does not match"):
+                                runtime.refresh_repository_credentials(policy, force=True)
+                            runtime.RESOLVED_POLICY_PATH.write_bytes(current)
+                            old = git(authority, "rev-parse", "HEAD")
+                            decision_file.write_text(yaml.safe_dump({**decision, "status": "revoked"}))
+                            revoked = commit(authority, "publish revocation")
+                            git(authority, "update-ref", "refs/remotes/origin/main", revoked)
+                            git(authority, "switch", "--detach", old)
+                            for operation in (runtime.refresh_repository_credentials, runtime.refresh_observations):
+                                with self.assertRaisesRegex(runtime.RuntimeError, "revoked"):
+                                    operation(policy)
+                            git(authority, "update-ref", "-d", "refs/remotes/origin/main")
+                            with self.assertRaisesRegex(runtime.RuntimeError, "origin/main is unavailable"):
+                                runtime.refresh_repository_credentials(policy)
+                            account.assert_not_called()
+                            deliver.assert_not_called()
+                    git(authority, "switch", "-C", "main", old)
+                    git(authority, "update-ref", "refs/remotes/origin/main", old)
+                    git(broker, "restore", "contracts/repository-custody/manifest.json")
+                    for name in revisions:
+                        self.assertEqual((workspace / name / "unpublished").read_text(), "keep")
+                        (workspace / name / "unpublished").unlink()
                 (main / "unique-pending").write_text("preserve unreviewed work")
                 with self.assertRaisesRegex(runtime.RuntimeError, "must be clean"):
                     runtime.resolve_security_decision(policy)
@@ -1165,6 +1235,113 @@ class CompleteRuntimeTests(unittest.TestCase):
             self.assertNotIn("secret-value-with-at-least-thirty-two-bytes", unit)
             self.assertEqual(env.stat().st_mode & 0o777, 0o600)
 
+    def test_timer_bootstrap_executes_only_the_selected_private_release(self):
+        release = runtime.scheduled_release
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "editing"
+            source.mkdir()
+            release.git(source, "init", "-b", "main")
+            launcher = source / release.SCRIPT
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(Path(release.__file__).read_bytes())
+            controller = launcher.with_name("console_complete_runtime.py")
+            controller.write_text("from pathlib import Path\nimport sys, referencing\n"
+                                  "STATE_ROOT = Path(__file__).parents[5]\n"
+                                  "def main(): print(sys.argv[1]); return 0\n")
+            (source / ".gitignore").write_text("__pycache__/\n*.pyc\n")
+            release.git(source, "add", ".")
+            release.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "admitted timer")
+            revision, tree = release.git(source, "rev-parse", "HEAD", "HEAD^{tree}").decode().split()
+            security = dict(platform_revision=revision, platform_tree=tree)
+            controller.write_text("raise SystemExit('draft executed')\n")
+            (source / "new-draft").touch()
+            repo = release.install(source, root, security)
+            self.assertEqual(release.install(source, root, security), repo)
+            self.assertFalse((repo / "new-draft").exists())
+            self.assertFalse(release.git(repo, "remote"))
+            for action in release.ACTIONS:
+                command = release.command(runtime.sys.executable, repo, action)
+                def invoke():
+                    return runtime.subprocess.run(command, cwd=source, text=True, capture_output=True,
+                                                  env={**os.environ, "PYTHONPATH": str(controller.parent)})
+                check = invoke()
+                self.assertEqual((check.returncode, check.stdout.strip()), (0, action), check.stderr)
+                # Neither ignored bytecode nor a changed controller may be imported.
+                ignored = (repo / release.SCRIPT).with_name("console_complete_runtime.pyc")
+                ignored.touch()
+                self.assertNotEqual(invoke().returncode, 0)
+                ignored.unlink()
+            extra = []
+            for n in range(3):
+                (source / "revision").write_text(str(n))
+                release.git(source, "add", "revision")
+                release.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "update")
+                rev, tree = release.git(source, "rev-parse", "HEAD", "HEAD^{tree}").decode().split()
+                extra.append(release.install(source, root, dict(platform_revision=rev, platform_tree=tree)))
+                os.utime(extra[-1], (2000000000 + n, 2000000000 + n))
+            (repo / "unique").touch()
+            release.retire_previous(root, extra[-1])
+            self.assertEqual([item.exists() for item in extra], [False, True, True])
+            self.assertTrue((repo / "unique").exists())
+            (repo / "unique").unlink()
+            installed = repo / release.SCRIPT
+            installed.write_bytes(b"raise SystemExit(0)")
+            self.assertIn("launcher changed", invoke().stderr)
+            installed.write_bytes(launcher.read_bytes())
+            installed.with_name(controller.name).write_text("raise SystemExit(0)")
+            self.assertNotEqual(invoke().returncode, 0)
+            with self.assertRaises(release.ReleaseError):
+                release.install(source, root, security)
+            self.assertTrue((source / "new-draft").exists())
+
+    def test_approved_profile_reads_use_commits_and_live_session_but_honor_published_suspension(self):
+        release = runtime.scheduled_release
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = root / ".dev-integration"
+            sessions.mkdir()
+            files = release.PROFILE_FILES
+            profile = "accepted-idea-delivery"
+            broker = "operator-orchestration-service"
+            governance = "workspace-governance"
+            entry = dict(lifecycle="active", owner_repo=broker, runtime_owner="platform-engineering",
+                         profile_path=files[broker])
+            registry = {"profiles": {profile: entry}}
+            revisions = {}
+            def publish(repo):
+                release.git(repo, "add", ".")
+                release.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "new admission state")
+                release.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+                return release.git(repo, "rev-parse", "HEAD").decode().strip()
+            for owner, relative in files.items():
+                path = root / owner / relative
+                path.parent.mkdir(parents=True)
+                release.git(root / owner, "init", "-b", "main")
+                path.write_text(yaml.safe_dump(registry if owner == governance else {"profile_id": profile}))
+                revisions[owner] = publish(root / owner)
+                path.write_text("corrupt draft")
+            with release.profile_workspace(root, revisions) as view:
+                self.assertEqual((view / ".dev-integration").resolve(), sessions)
+                self.assertEqual(yaml.safe_load((view / governance / files[governance]).read_text()), registry)
+                self.assertEqual(yaml.safe_load((view / broker / files[broker]).read_text()), {"profile_id": profile})
+            self.assertFalse(view.exists())
+            self.assertEqual((root / broker / files[broker]).read_text(), "corrupt draft")
+            registry["profiles"]["unrelated"] = {"lifecycle": "inactive"}
+            (root / governance / files[governance]).write_text(yaml.safe_dump(registry))
+            publish(root / governance)
+            with release.profile_workspace(root, revisions):
+                pass
+            entry["lifecycle"] = "suspended"
+            (root / governance / files[governance]).write_text(yaml.safe_dump(registry))
+            publish(root / governance)
+            with self.assertRaisesRegex(release.ReleaseError, "admission changed"):
+                with release.profile_workspace(root, revisions):
+                    self.fail("suspended profile admitted")
+
     def test_repository_refresh_units_use_surviving_source_and_no_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             units = Path(temp_dir) / "units"
@@ -1174,10 +1351,12 @@ class CompleteRuntimeTests(unittest.TestCase):
                 patch.object(runtime, "run"),
                 patch.object(runtime.shutil, "which", return_value="/usr/bin/python3"),
             ):
-                runtime.write_repository_refresh_units()
+                with (patch.object(runtime.scheduled_release, "install", return_value=Path("/tmp/installed")),
+                      patch.object(runtime.scheduled_release, "command", return_value=["python3", "refresh-credentials"])):
+                    runtime.write_repository_refresh_units(self.accepted_policy())
             service = (units / runtime.REPOSITORY_REFRESH_SERVICE).read_text()
             timer = (units / runtime.REPOSITORY_REFRESH_TIMER).read_text()
-            self.assertIn("WorkingDirectory=/tmp/reviewed-source", service)
+            self.assertIn("WorkingDirectory=/tmp/installed", service)
             self.assertIn("refresh-credentials", service)
             self.assertIn("After=network.target workspace-devint-accepted-idea-delivery-", service)
             self.assertIn("SuccessExitStatus=75", service)
@@ -1205,9 +1384,9 @@ class CompleteRuntimeTests(unittest.TestCase):
                 with (
                     patch.object(runtime, "STATE_ROOT", state),
                     patch.object(runtime, "REPOSITORY_PROVISIONING_RECEIPT", delivery_receipt),
-                    patch.object(runtime, "resolve_security_decision", return_value=(policy, {})),
-                    patch.object(runtime, "require_materialized_policy"),
-                    patch.object(runtime, "require_activation_allowed"),
+                    patch.object(runtime, "resolve_maintenance", return_value=policy),
+                    patch.object(runtime.scheduled_release, "profile_workspace", return_value=nullcontext(state)),
+
                     patch.object(runtime, "deliver_repository_provisioning_identity", return_value=delivered) as deliver,
                     patch.object(runtime, "repository_provisioning_status") as readiness,
                     patch.object(runtime, "namespace", return_value="devint-test"),
@@ -1259,9 +1438,9 @@ class CompleteRuntimeTests(unittest.TestCase):
             with (
                 patch.object(runtime, "STATE_ROOT", state),
                 patch.object(runtime, "REPOSITORY_PROVISIONING_RECEIPT", state / "missing.json"),
-                patch.object(runtime, "resolve_security_decision", return_value=(policy, {})),
-                patch.object(runtime, "require_materialized_policy"),
-                patch.object(runtime, "require_activation_allowed"),
+                patch.object(runtime, "resolve_maintenance", return_value=policy),
+                patch.object(runtime.scheduled_release, "profile_workspace", return_value=nullcontext(state)),
+
                 patch.object(runtime, "refresh_record_authorities", side_effect=runtime.record_authority.RecordAuthorityError("provider unavailable")),
                 patch.object(runtime, "deliver_repository_provisioning_identity", return_value=delivered) as deliver,
                 patch.object(runtime, "workflow_credential_manager") as credentials,

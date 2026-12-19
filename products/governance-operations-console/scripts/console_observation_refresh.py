@@ -11,6 +11,7 @@ import sys
 
 import console_runtime_observations as observations
 import console_component_diagnostics as diagnostics
+import console_scheduled_release as scheduled_release
 
 SERVICE = "governance-console-observations.service"
 TIMER = "governance-console-observations.timer"
@@ -128,8 +129,7 @@ def install(*, repo_root, state_root, unit_root, run):
         from dev_integration_auto_resume import _systemd_quote, _systemd_path_value
     finally:
         sys.path.pop(0)
-    command = [python, str(repo_root / "products/governance-operations-console/scripts/console_complete_runtime.py"),
-               "refresh-observations"]
+    command = scheduled_release.command(python, repo_root, "refresh-observations")
     unit_root.mkdir(parents=True, exist_ok=True)
     service = f"""[Unit]
 Description=Refresh admitted Governance Console runtime observations

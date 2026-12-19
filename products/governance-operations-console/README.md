@@ -15,6 +15,10 @@ This directory defines how the Platform supplies display-safe operator
 identity, session truth, and admitted runtime observations to the Governance
 Operations Console server.
 
+See [How scheduled renewal works](runbooks/operate-complete-runtime.md#how-scheduled-renewal-works)
+for the release diagram, stop conditions, verification and recovery. The
+credential and health timers use a private copy of the approved Platform code.
+
 ## Current Shape
 
 The current implementation extends the existing `dev-integration` session

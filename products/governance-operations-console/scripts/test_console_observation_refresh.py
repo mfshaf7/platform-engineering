@@ -111,8 +111,10 @@ class ObservationRefreshTests(unittest.TestCase):
         units = self.root / "units"
         calls = []
         repo_root = Path(refresh.__file__).resolve().parents[3]
-        refresh.install(repo_root=repo_root, state_root=self.root, unit_root=units,
-            run=lambda command: calls.append(command))
+        from unittest.mock import patch
+        with patch.object(refresh.scheduled_release, "command", return_value=["python3", "refresh-observations"]):
+            refresh.install(repo_root=repo_root, state_root=self.root, unit_root=units,
+                run=lambda command: calls.append(command))
         service = (units / refresh.SERVICE).read_text()
         timer = (units / refresh.TIMER).read_text()
         self.assertIn("refresh-observations", service)

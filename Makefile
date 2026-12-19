@@ -465,11 +465,9 @@ validate:
 	python3 products/governance-operations-console/scripts/console_session_projection.py validate
 	python3 products/governance-operations-console/scripts/test_console_session_projection.py
 	python3 products/governance-operations-console/scripts/console_runtime_observations.py validate
-	python3 products/governance-operations-console/scripts/test_console_runtime_observations.py
-	python3 products/governance-operations-console/scripts/test_console_cross_domain_activation.py
 	python3 products/governance-operations-console/scripts/test_console_frontend_artifact.py
 	python3 scripts/test_wsl_memory.py
-	python3 scripts/test_platform_checkpoint.py
+	python3 scripts/test_dev_storage.py
 	python3 products/governance-operations-console/scripts/test_console_artifact_recovery.py
 	python3 scripts/test_runtime_artifact_integrity.py
 	python3 scripts/test_runtime_image_archives.py
@@ -490,10 +488,15 @@ validate:
 	python3 products/governance-operations-console/scripts/test_console_release_dispatch.py
 	python3 products/governance-operations-console/scripts/test_console_release_source.py
 	python3 products/governance-operations-console/scripts/test_prototype_closure_disposition.py
-	python3 products/governance-operations-console/scripts/test_console_complete_runtime.py
 	python3 products/governance-operations-console/scripts/test_console_record_authority.py
+	python3 products/governance-operations-console/scripts/test_console_repository_reader.py
+	python3 products/governance-operations-console/scripts/test_console_repository_connections.py
+	cd products/governance-operations-console/scripts && PYTHONPATH="$(CURDIR)/scripts" python3 -m unittest \
+		test_console_instance_records test_console_instance_source test_console_private_source \
+		test_console_private_checkout test_console_component_diagnostics test_console_startup_log
 	python3 scripts/repository_provider_identity.py validate
 	python3 scripts/test_repository_provider_identity.py
+	python3 scripts/test_repository_provider_account.py
 	python3 scripts/repository_provisioning_identity.py validate
 	python3 scripts/test_repository_provisioning_identity.py
 	python3 scripts/repository_lifecycle_identity.py validate
@@ -509,10 +512,10 @@ validate:
 	python3 scripts/test_prototype_closure_evidence.py
 	python3 scripts/agent_source_identity.py validate
 	python3 scripts/test_agent_source_identity.py
-	python3 scripts/test_agent_source_intent.py
-	python3 scripts/test_dev_integration.py
+	# The admitted suite includes agent intent, checkpoint, routing, provider and Console runtime tests.
+	OOS_REPO_ROOT="$(abspath $(OOS_REPO_ROOT))" python3 scripts/test_dev_integration.py
+	# Composition tests already collect CompositionPreflightTests.
 	python3 scripts/test_dev_integration_compositions.py
-	python3 scripts/test_dev_integration_preflight.py
 	python3 dev-integration/compositions/lifecycle-context/test_lifecycle.py
 	python3 scripts/test_dev_integration_auto_resume.py
 	python3 products/openproject/catalog-control/test_validate_catalog_control.py
@@ -522,6 +525,8 @@ validate:
 	python3 scripts/test_ai_model_profiles.py
 	python3 scripts/model_profile_lifecycle.py --oos-repo-root "$(OOS_REPO_ROOT)" validate
 	OOS_REPO_ROOT="$(OOS_REPO_ROOT)" python3 scripts/test_model_profile_lifecycle.py
+	OOS_REPO_ROOT="$(OOS_REPO_ROOT)" python3 products/governance-operations-console/scripts/test_console_model_profiles.py
+	python3 scripts/test_profile_request_setup.py
 	python3 scripts/test_governed_ai_gateway_policy.py
 	python3 scripts/test_governed_ai_gateway_runtime.py
 	python3 scripts/test_native_advisor_schema.py
@@ -529,6 +534,9 @@ validate:
 	python3 scripts/validate_operational_docs.py
 	python3 products/openproject/scripts/validate_delivery_art_blocker_workflow_projection.py --repo-root . --oos-repo-root "$(OOS_REPO_ROOT)"
 	python3 products/openproject/scripts/test_validate_delivery_art_blocker_workflow_projection.py
+	python3 products/openproject/scripts/test_openproject_check_delivery_art_quality.py
+	python3 products/openproject/scripts/test_openproject_platform_admin_adapter.py
+	python3 products/openproject/scripts/test_validate_openproject_platform_admin_surface.py
 	python3 scripts/validate_environment_readiness.py status stage
 	python3 scripts/validate_environment_readiness.py status prod
 	python3 scripts/validate_single_host_scaling.py

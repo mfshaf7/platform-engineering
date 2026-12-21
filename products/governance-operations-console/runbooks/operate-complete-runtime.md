@@ -56,6 +56,10 @@ activation. Never use the provisioning token for archive actions.
 Keep the full `lifecycle/` directory on the existing OOS custody mount,
 including immutable receipts. Roll back the write bindings first.
 Read-only history requires existing `requests/` and `repositories/` folders.
+On first activation the approved workflow service creates the journal. Startup
+enables history with that service and verifies the folders after it starts.
+Without write approval only existing history can open. If the folders are
+missing after startup, verify the service and custody mount before resuming.
 Never initialize empty folders to clear a warning.
 
 Delivery rechecks the selection, uses Secret resource-version CAS, and reuses the

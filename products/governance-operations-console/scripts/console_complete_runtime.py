@@ -1607,12 +1607,16 @@ def secret_environment(name, keys):
         "name": name, "key": key}}} for key in sorted(keys)]
 
 
-def repository_lifecycle_environment(repository_oos, repository_wgcf, *, enabled=False):
-    """Keep the existing journal readable when writes are off. Never create empty history on lookup."""
+def repository_history_available():
     directory = REPOSITORY_STATE_ROOT / "lifecycle"
-    history = all(path.is_dir() and not path.is_symlink() for path in (
+    return all(path.is_dir() and not path.is_symlink() for path in (
         directory, directory / "repositories", directory / "requests",
     ))
+
+
+def repository_lifecycle_environment(repository_oos, repository_wgcf, *, enabled=False):
+    """The approved writer initializes history. Read-only use requires an existing journal."""
+    history = enabled or repository_history_available()
     return {
         "OOS_REPOSITORY_LIFECYCLE_STATE_ROOT": repository_oos["state_mount_path"] + "/lifecycle",
         "OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED": "true" if history else "false",
@@ -1899,6 +1903,8 @@ def repository_provisioning_status(policy: dict[str, Any]) -> dict[str, Any]:
         != str(REPOSITORY_STATE_ROOT)
     ):
         raise RuntimeError("the OOS repository-custody state binding is incomplete")
+    if policy.get("repository_lifecycle_enabled") is True and not repository_history_available():
+        raise RuntimeError("the approved repository lifecycle history is unavailable on the custody mount")
 
     wgcf_namespace = repository_wgcf["namespace_pattern"].replace("{operator}", operator())
     wgcf_deployment = json.loads(run([

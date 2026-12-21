@@ -95,12 +95,18 @@ def prepare(repo: Path, body: dict, *, workspace: Path | None = None):
     target = None if intent in {"suspend", "retire"} else target
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     source = native.source_state(repo, source_version=head)
-    output = current["provider_output_schema_ref"]
+    try:
+        output = native.policy_output_reference(current)
+    except native.LifecycleError as exc:
+        raise ProfileError(str(exc)) from exc
     # Resolve only the owner-recorded schema, never a browser path.
     output_root = repo if output["repo"] == "platform-engineering" else (workspace or repo.parent) / output["repo"]
     output_path = (output_root / output["path"]).resolve()
     if not output_path.is_relative_to(output_root.resolve()) or not output_path.is_file():
         raise ProfileError("The output contract is unavailable from its recorded owner.")
+    tasks = current.get("task_contracts", {}).get("allowed", {})
+    capability = current.get("capability_id", profile_id)
+    affected = [f"{capability}/{task}" for task in sorted(tasks)] or current["allowed_callers"]
     callers = [{"caller_id": caller, "owner_repo": caller.split("/", 1)[0]} for caller in current["allowed_callers"]]
     if any("/" not in row["caller_id"] for row in callers):
         raise ProfileError("The profile has an unresolved workflow registration.")
@@ -120,7 +126,7 @@ def prepare(repo: Path, body: dict, *, workspace: Path | None = None):
     return {"schema_version": 1, "preparation_digest": digest({"input": body, "candidate": candidate}), "candidate": candidate,
             "profile_id": profile_id, "intent": intent, "current_state": 'not created' if intent=='create' else current["status"],
             "result_state": {"suspend": "suspended", "retire": "retired"}.get(intent, (target or {}).get("status")),
-            "affected_workflows": current["allowed_callers"], "security_acceptance_required": intent in {"activate", "exception"},"policy_changes":changes_for_review,"can_submit":intent!='amend' or bool(changes_for_review),
+            "affected_workflows": affected, "security_acceptance_required": intent in {"activate", "exception"},"policy_changes":changes_for_review,"can_submit":intent!='amend' or bool(changes_for_review),
             "impact": "Creates a separate suspended profile using this template's workflow contracts. Activation and selecting it for the AI capability are separate steps." if intent=='create' else "Current settings were read without changing permission. Change an operating rule or limit before submitting an amendment." if intent=='amend' and not changes_for_review else "Policy changes suspend this profile until separately reviewed activation." if intent=='amend' else "Running permission changes only after reviewed source is applied and the runtime is checked.",
             "profile_setup": {"profile_id": None if intent == "create" else profile_id,
                 "source": None if intent == "create" else {"registry_ref": {"uri": "repo://platform-engineering/" + native.REGISTRY.as_posix(), "digest": source["registry_digest"]}, "source_version": head},

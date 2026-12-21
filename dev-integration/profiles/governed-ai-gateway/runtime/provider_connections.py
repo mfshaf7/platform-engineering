@@ -120,7 +120,8 @@ class ProviderConnections:
             for item in state["connections"].values() if item["state"] != "removed"]}
 
     def snapshot(self):
-        with locked(self.lock, blocking=False):
+        # Readers may overlap. Never wait for, or look through, a writer.
+        with locked(self.lock, blocking=False, shared=True):
             return self._public(self._read())
 
     def lock_connection(self, connection_id):

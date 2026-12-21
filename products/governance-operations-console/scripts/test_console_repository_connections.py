@@ -107,6 +107,14 @@ class ConnectionTests(unittest.TestCase):
         self.write_selection(); self.manager.path.chmod(0o644)
         with self.assertRaises(runtime.identity.IdentityError): runtime.selection(self.manager.path)
 
+    def test_lifecycle_denies_all_repositories_before_issuing_authority(self):
+        item = self.value["connections"][1]
+        item["grants"]["lifecycle"] = {"app_id": 3, "installation_id": 33,
+            "repository": {"name": "todo", "provider_repository_id": "901"}}
+        with self.assertRaisesRegex(runtime.identity.IdentityError, "selected-repository"):
+            runtime.issue(item, "lifecycle", client=self.client(), key=None)
+        self.assertEqual(self.issued, 0)
+
     def test_lifecycle_keeps_exactly_one_repository_and_provisioning_retains_selected_installation(self):
         self.value['connections'][1]['grants']['lifecycle'] = {"app_id": 3, "installation_id": 33,
             "repository": {"name": "todo", "provider_repository_id": "901"}}

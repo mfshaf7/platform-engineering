@@ -79,6 +79,8 @@ def issue(item, role, *, client, key):
             or account.get("type") != ("User" if item["account_type"] == "personal" else "Organization")
             or type(account.get("id")) is not int or account["id"] <= 0):
         raise identity.IdentityError("GitHub installation does not match the selected account and access scope")
+    if role == "lifecycle" and (item["account_type"] != "organization" or installed.get("repository_selection") != "selected"):
+        raise identity.IdentityError("Archive access needs a selected-repository installation")
     binding = {"provider": "github", "account_id": str(account["id"]), "account": item["account"].lower(),
         "account_type": item["account_type"], "role": role, **grant, "permissions": permissions}
     digest = "sha256:" + hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

@@ -1094,6 +1094,55 @@ class CompleteRuntimeTests(unittest.TestCase):
                 (main / "pending-change").write_text("unique work", encoding="utf-8")
                 self.assertEqual(runtime.persistent_platform_source(), candidate)
 
+    def test_only_matching_security_and_two_source_manifests_enable_archive(self):
+        revisions = {name: key * 40 for key, name in (
+            ("a", "operator-orchestration-service"), ("b", "workspace-governance-control-fabric"),
+        )}
+        decision = {"reviewed_revisions": revisions, "reviewed_trees": {"platform-engineering": "d" * 40}}
+        source = "- decision: `approved-with-findings`"
+        ref = {"uri": "repo://test", "digest": "sha256:" + "f" * 64}
+        grant = {"status": "accepted", "review_ref": runtime.LIFECYCLE_REVIEW,
+                 "reviewed_revisions": revisions, "reviewed_platform_tree": "d" * 40}
+        approval = {
+            "enabled": True, "allowed_runtime_profile": "dev-integration",
+            "active_capabilities": ["archive-provider", "unarchive-provider"],
+            "security_review": {"repo": "security-architecture", "path": runtime.LIFECYCLE_REVIEW,
+                "commit": "c" * 40, "content_sha256": sha256(source.encode()).hexdigest(),
+                "decision": "approved-with-findings"},
+        }
+        def read(repo, revision, path):
+            if path == runtime.LIFECYCLE_REVIEW:
+                return source
+            field = "runtime_activation" if "repository-lifecycle" in path else "lifecycle_activation"
+            return json.dumps({field: approval, "authority": {"uri": ref["uri"], "sha256": "f" * 64}})
+        def allowed(**changes):
+            header = {"repository_lifecycle_activation": {**grant, **changes}}
+            review = "---\n" + json.dumps(header) + "\n---\n"
+            return runtime.reviewed_repository_lifecycle(review, decision, ref, Path("security"), "e" * 40)
+        with patch.object(runtime, "_git_file", side_effect=read):
+            self.assertFalse(runtime.reviewed_repository_lifecycle("", decision, ref, None, None))
+            self.assertFalse(allowed(status="revoked"))
+            self.assertTrue(allowed())
+            with self.assertRaises(RuntimeError):
+                allowed(reviewed_platform_tree="8" * 40)
+            approval["security_review"]["content_sha256"] = "0" * 64
+            with self.assertRaises(RuntimeError):
+                allowed()
+
+    def test_repository_history_requires_existing_storage_and_has_no_write_access(self):
+        repository = runtime.validate_policy()["repository_provisioning"]
+        with tempfile.TemporaryDirectory() as root, patch.object(runtime, "REPOSITORY_STATE_ROOT", Path(root)):
+            def settings():
+                return runtime.repository_lifecycle_environment(repository["oos"], repository["wgcf"])
+            directory = Path(root) / "lifecycle"
+            self.assertEqual(settings()["OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED"], "false")
+            self.assertFalse(directory.exists())
+            (directory / "repositories").mkdir(parents=True)
+            self.assertEqual(settings()["OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED"], "false")
+            (directory / "requests").mkdir()
+            self.assertEqual(settings()["OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED"], "true")
+            self.assertEqual(settings()["OOS_REPOSITORY_LIFECYCLE_ENABLED"], "false")
+
     def test_kubernetes_secret_is_sent_on_stdin_not_process_arguments(self) -> None:
         policy = runtime.validate_policy()
         policy["security"] = {
@@ -1160,6 +1209,12 @@ class CompleteRuntimeTests(unittest.TestCase):
         flattened = " ".join(" ".join(call) for call, _kwargs in calls)
         env = {row["name"]: row for row in pod["containers"][0]["env"]}
         self.assertEqual(env["OOS_REPOSITORY_CUSTODY_ENABLED"]["value"], "true")
+        self.assertEqual(env["OOS_REPOSITORY_LIFECYCLE_STATE_ROOT"]["value"], "/var/lib/oos/repository-custody/lifecycle")
+        self.assertEqual(env["OOS_REPOSITORY_LIFECYCLE_ENABLED"]["value"], "false")
+        self.assertEqual(env["OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED"]["value"], "false")
+        self.assertEqual(env["WGCF_REPOSITORY_LIFECYCLE_BASE_URL"], env["WGCF_REPOSITORY_CUSTODY_BASE_URL"] | {
+            "name": "WGCF_REPOSITORY_LIFECYCLE_BASE_URL",
+        })
         self.assertEqual(env["OOS_PLATFORM_OPERATION_PROVIDER_CALLER_SECRET"]["valueFrom"]["secretKeyRef"]["name"], runtime.SECRET_NAME)
         self.assertNotIn("rollout restart", flattened)
         self.assertNotIn("--from=secret/operator-orchestration-service-repository-provisioning-provider", flattened)
@@ -1612,6 +1667,9 @@ class CompleteRuntimeTests(unittest.TestCase):
         ])
         self.assertEqual(pod["containers"][0]["volumeMounts"][0]["$patch"], "delete")
         self.assertIn("OOS_REPOSITORY_CUSTODY_ENABLED-", flattened)
+        self.assertIn("OOS_REPOSITORY_LIFECYCLE_ENABLED-", flattened)
+        self.assertIn("OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED-", flattened)
+        self.assertIn("OOS_REPOSITORY_LIFECYCLE_STATE_ROOT-", flattened)
 
     def test_rollback_removes_oos_binding_before_cross_domain_waits(self) -> None:
         policy = runtime.validate_policy()

@@ -40,6 +40,24 @@ and readback-verified for that one repository, preserving the existing maximum-o
 scope. Account-wide lifecycle tokens are denied, and the separate activation gate
 still applies. Source authoring retains its separately verified Source App.
 
+For archive access use a dedicated App with Administration write, Metadata
+read and no webhook. Select only the approved repository at installation.
+Keep its key in the lifecycle Vault location. Validate the separate grant
+against the immutable repository ID before changing the active selection.
+Changing the private selection affects the running renewal timer.
+
+Only a release approved for archiving supplies the lifecycle policy to
+the Console. The Security review must accept `repository_lifecycle_activation`
+for the exact source revisions and Platform tree. The OOS and WGCF manifests
+must agree on the review, policy, dev-integration profile and the two allowed
+actions. Missing or revoked approval leaves archiving off. A mismatch blocks
+activation. Never use the provisioning token for archive actions.
+
+Keep the full `lifecycle/` directory on the existing OOS custody mount,
+including immutable receipts. Roll back the write bindings first.
+Read-only history requires existing `requests/` and `repositories/` folders.
+Never initialize empty folders to clear a warning.
+
 Delivery rechecks the selection, uses Secret resource-version CAS, and reuses the
 existing rollout/fingerprint probe. Previous in-memory tokens are revoked after
 consumption; a crash leaves any unretired old lease bounded by native expiry.

@@ -111,16 +111,20 @@ class ProjectRuntimeSetupTests(unittest.TestCase):
         self.assertIn("node-frontend", provider.inspect_settings(source)["compatible_recipes"])
         self.assertEqual(provider.read_setup(selection)["setup"], initial["setup"])
         self.assertIsNone(provider.read_instance(selection)["instance"])
-        for changes in ({"data_mib": 0}, {"app_root": "."}, {"run_port": 80},
-                        {"embedding_origin": "https://elsewhere.invalid:3317"},
-                        {"development_variables": {"PATH": "/host/bin"}},
-                        {"development_variables": {"APP_MODE": "$(PORT)"}},
-                        {"resources": {"build": {"cpu_millis": 9999}, "serve": {}}}):
-            with self.assertRaises(ValueError):
+        for changes, reason in [
+            ({"data_mib": 0}, "cannot shrink"),
+            ({"app_root": "."}, "supported project runtime settings"),
+            ({"run_port": 80}, "reviewed preview port"),
+            ({"embedding_origin": "https://elsewhere.invalid:3317"}, "embedding origin"),
+            ({"development_variables": {"PATH": "/host/bin"}}, "allowlist"),
+            ({"development_variables": {"APP_MODE": "$(PORT)"}}, "bounded literal values"),
+            ({"resources": {"build": {"cpu_millis": 9999}, "serve": {}}}, "resource limits"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
                 provider.save_settings({**draft, "changes": changes})
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "does not match the current Platform admission"):
             provider.save_settings({**draft, "subject": {"kind": "delivery", "ref": "delivery:other"}})
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Git source changed"):
             provider.save_settings({**draft, "source_commit": "7"*40})
         with patch("console_project_runtime_setup.write_json_atomic", wraps=write_json_atomic) as write:
             def interrupted(path, record):
@@ -128,7 +132,7 @@ class ProjectRuntimeSetupTests(unittest.TestCase):
                     raise OSError("simulated interruption before publishing current")
                 return write_json_atomic(path, record)
             write.side_effect = interrupted
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "simulated interruption before publishing current"):
                 provider.save_settings(draft)
         self.assertEqual(self.store.read(self.scope), initial)
         saved = provider.save_settings(draft)

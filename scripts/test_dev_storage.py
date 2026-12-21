@@ -57,7 +57,7 @@ class Retention(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(host, 'mounted_or_busy', return_value=False):
             root = Path(tmp)
             other = root/'scratch/job-abcdefgh'
-            other.mkdir(parents=True)
+            other.mkdir(mode=0o700, parents=True)
             (root/'.worktrees/empty').mkdir(parents=True)
             job = root/'scratch/job-12345678'
             job.mkdir(mode=0o700)
@@ -67,19 +67,31 @@ class Retention(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'recent'):
                     host.released_job(job.name, True)
                 with patch.object(host.time,'time',return_value=host.time.time()+5*host.DAY):
-                    for bad in ['job-../bad', '../other', 'job-*', other.name]:
-                        with self.assertRaises(RuntimeError):
+                    for bad in ['job-../bad', '../other', 'job-*']:
+                        with self.assertRaisesRegex(RuntimeError, 'expected one job identifier'):
                             host.released_job(bad, True)
-                    for path in [job/'.git', job/'.env', job/'later']:
-                        path.write_text("new work")
-                        os.utime(path, (1,1))
-                        with self.assertRaises(RuntimeError):
+                    with self.assertRaisesRegex(RuntimeError, 'release missing'):
+                        host.released_job(other.name, True)
+                    for name in ('.git', '.env', 'link'):
+                        path = job / name
+                        if name == 'link':
+                            path.symlink_to(other)
+                        else:
+                            path.write_text("new work")
+                        # Mark the folder after the file exists to exercise the content rule.
+                        marker.write_text(job.name)
+                        with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, 'linked or unclassified'):
                             host.released_job(job.name, True)
+                        self.assertTrue(path.exists())
                         path.unlink()
-                    (job/'link').symlink_to(other)
-                    with self.assertRaises(RuntimeError):
+                    marker.write_text(job.name)
+                    later = job / 'later'
+                    later.write_text("new work")
+                    os.utime(later, (1, 1))
+                    with self.assertRaisesRegex(RuntimeError, 'changed after release|changed, linked'):
                         host.released_job(job.name, True)
-                    (job/'link').unlink()
+                    self.assertEqual(later.read_text(), "new work")
+                    later.unlink()
                     marker.write_text(job.name)
                     self.assertEqual(host.released_job(job.name, False), {'eligible': job.name})
                     self.assertTrue(job.exists())
@@ -197,9 +209,14 @@ class ImageRecovery(unittest.TestCase):
         row = f'{self.key} type {self.digest} 1KiB linux/amd64 -\n'
         with patch.object(image,'native',side_effect=[cri,(header+row).encode()]):
             self.assertEqual(image.inventory()[1],{self.key:self.digest})
-        for data in ['',header,header+'truncated',header+row+row]:
-            with patch.object(image,'native',side_effect=[cri,data.encode()]):
-                with self.assertRaises(RuntimeError):
+        for data, reason in [
+            ('', 'missing image inventory'),
+            (header, 'invalid inventory'),
+            (header + 'truncated', 'incomplete or ambiguous'),
+            (header + row + row, 'incomplete or ambiguous'),
+        ]:
+            with self.subTest(data=data), patch.object(image, 'native', side_effect=[cri, data.encode()]):
+                with self.assertRaisesRegex(RuntimeError, reason):
                     image.inventory()
 
     def test_timeout_after_actual_removal(self):

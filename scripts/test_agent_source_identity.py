@@ -118,7 +118,8 @@ class CurrentWorkspaceInventoryTests(unittest.TestCase):
         self.assertEqual(operating.repository_inventory_ref["revision"], head)
         self.assertEqual(operating.contract_digest, self.contract.contract_digest)
         self.assertEqual([repo.full_name for repo in operating.repositories], ["mfshaf7/workspace-governance"])
-        with self.assertRaises(module.IdentityError): module.expected_repository(operating, "sample-org/sample-app")
+        with self.assertRaisesRegex(module.IdentityError, "outside the approved Agent source installation"):
+            module.expected_repository(operating, "sample-org/sample-app")
         self.assertEqual(observe.call_count, 2)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
@@ -130,32 +131,39 @@ class CurrentWorkspaceInventoryTests(unittest.TestCase):
             maintenance = module.load_operating_contract(args, maintenance=True)
             commission = module.load_operating_contract(args)
         self.assertEqual(module.expected_repository(maintenance, "sample-org/sample-app").provider_repository_id, 900)
-        with self.assertRaises(module.IdentityError): module.expected_repository(commission, "sample-org/sample-app")
-        with self.assertRaises(module.IdentityError): module.select_installation(maintenance, "sample-org/sample-app")
+        with self.assertRaisesRegex(module.IdentityError, "outside the approved Agent source installation"):
+            module.expected_repository(commission, "sample-org/sample-app")
+        with self.assertRaisesRegex(module.IdentityError, "no approved source App installation"):
+            module.select_installation(maintenance, "sample-org/sample-app")
         self.records["repos"]["sample-app"]["posture"] = "suspended"
         self.inventory.write_text(yaml.safe_dump(self.records)); self.git("add", "."); self.git("commit", "-m", "suspend fixture owner")
         head = self.git("rev-parse", "HEAD"); self.git("update-ref", "refs/remotes/origin/main", head)
         with mock.patch.object(module, "load_contract", return_value=self.contract), mock.patch.object(
             module, "observe_public_repository_main", return_value=head):
-            with self.assertRaises(module.IdentityError):
+            with self.assertRaisesRegex(module.IdentityError, "outside the approved Agent source installation"):
                 module.expected_repository(module.load_operating_contract(args, maintenance=True), "sample-org/sample-app")
 
     def test_dirty_unfetched_wrong_provider_and_midread_changed_source_are_denied(self):
         head = self.promote()
         with mock.patch.object(module, "observe_public_repository_main", return_value="f" * 40):
-            with self.assertRaises(module.IdentityError): module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
+            with self.assertRaisesRegex(module.IdentityError, "fast-forward Workspace Governance"):
+                module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
         with mock.patch.object(module, "observe_public_repository_main", side_effect=[head, "f" * 40]):
-            with self.assertRaises(module.IdentityError): module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
+            with self.assertRaisesRegex(module.IdentityError, "inventory changed during maintenance"):
+                module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
         self.git("update-ref", "refs/remotes/origin/main", self.base)
-        with self.assertRaises(module.IdentityError): module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
+        with self.assertRaisesRegex(module.IdentityError, "fast-forward Workspace Governance"):
+            module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
         self.git("update-ref", "refs/remotes/origin/main", head)
         dirty = self.root / "preserve.txt"
         dirty.write_text("unique operator work")
-        with self.assertRaises(module.IdentityError): module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
+        with self.assertRaisesRegex(module.IdentityError, "clean canonical main checkout"):
+            module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
         self.assertEqual(dirty.read_text(), "unique operator work")
         dirty.unlink()
         self.git("remote", "set-url", "origin", "https://github.com/foreign/workspace-governance.git")
-        with self.assertRaises(module.IdentityError): module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
+        with self.assertRaisesRegex(module.IdentityError, "clean canonical main checkout"):
+            module.read_current_workspace_inventory(self.contract, self.inventory, self.args)
 
 
 class ProviderState:

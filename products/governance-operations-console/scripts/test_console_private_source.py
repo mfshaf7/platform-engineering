@@ -130,11 +130,15 @@ class PrivateSourceTests(unittest.TestCase):
         self.assertNotIn("private-application.py", serialized)
 
     def test_arbitrary_files_and_stale_review_fail_before_key_or_token_access(self):
-        for change in (lambda v: v.update(paths=["private-application.py"]),
-                       lambda v: v["authority_ref"]["record_ref"].update(version=4),
-                       lambda v: v.update(paths=["README.md", "AGENTS.md"])):
-            value = copy.deepcopy(self.input); change(value)
-            with self.assertRaises((PrivateSourceError, ValueError)): self.inspect(value=value)
+        for change, reason in [
+            (lambda v: v.update(paths=["private-application.py"]), "trusted control files"),
+            (lambda v: v["authority_ref"]["record_ref"].update(version=4), "authority changed after"),
+            (lambda v: v.update(paths=["README.md", "AGENTS.md"]), "trusted control files"),
+        ]:
+            value = copy.deepcopy(self.input)
+            change(value)
+            with self.assertRaisesRegex(PrivateSourceError, reason):
+                self.inspect(value=value)
         self.assertEqual(self.server.reads, [])
         self.assertEqual(self.state.issued, [])
 
@@ -149,21 +153,32 @@ class PrivateSourceTests(unittest.TestCase):
 
     def test_source_app_permission_mismatch_is_denied_before_mint(self):
         self.state.mode = "overprivileged"
-        with self.assertRaises(PrivateSourceError): self.inspect()
+        with self.assertRaisesRegex(PrivateSourceError, "protected source connection"):
+            self.inspect()
         self.assertEqual(self.state.issued, [])
 
     def test_changed_main_wrong_blob_symlink_and_incomplete_tree_withhold_source_and_revoke(self):
-        for mode in ("changed-main", "wrong-blob", "symlink", "truncated"):
+        for mode, reason in [
+            ("changed-main", "source main changed"),
+            ("wrong-blob", "Git content identity"),
+            ("symlink", "regular UTF-8 files"),
+            ("truncated", "control directory is unavailable"),
+        ]:
             with self.subTest(mode=mode):
                 self.state.mode, self.server.main_reads = mode, 0
-                with self.assertRaises(PrivateSourceError): self.inspect()
-                self.assertEqual(len(self.state.revoked), len(self.state.issued))
+                previous = len(self.state.issued)
+                with self.assertRaisesRegex(PrivateSourceError, reason):
+                    self.inspect()
+                self.assertEqual(len(self.state.issued), previous + 1)
+                self.assertEqual(self.state.revoked[-1], f"agent-source-secret-{self.state.serial}")
+                self.assertEqual(len(self.state.revoked), previous + 1)
 
     def test_changed_registration_after_source_read_is_not_a_success(self):
         changed = copy.deepcopy(self.snapshot)
         changed.source_authority["record_ref"]["version"] += 1
         states = iter((self.snapshot, changed))
-        with self.assertRaises(PrivateSourceError): self.inspect(reader=lambda: next(states))
+        with self.assertRaisesRegex(PrivateSourceError, "authority changed during inspection"):
+            self.inspect(reader=lambda: next(states))
         self.assertEqual(len(self.state.revoked), 1)
 
     def test_revocation_failure_withholds_all_source_contents(self):
@@ -197,11 +212,21 @@ class PrivateSourceTests(unittest.TestCase):
         self.assertEqual(result["files"], {"app/main.mjs": {"git_blob": "3" * 40, "git_mode": "100755", "size": 123}})
         self.assertEqual(inspect({**request, "expected_main": result["current_main"]}), {"current_main": "a" * 40})
         self.assertNotIn("3" * 40, " ".join(self.server.reads))
-        for mode in ("unmerged", "truncated", "wrong-blob", "symlink", "changed-main"):
+        for mode, reason in [
+            ("unmerged", "merge is not in current canonical main"),
+            ("truncated", "complete bounded canonical tree"),
+            ("wrong-blob", "metadata bytes do not match"),
+            ("symlink", "bounded regular committed file"),
+            ("changed-main", "source changed during the transfer"),
+        ]:
             with self.subTest(mode=mode):
                 self.server.main_reads, self.state.mode = 0, mode
-                with self.assertRaises(PrivateSourceError): inspect(request)
-        self.assertEqual(len(self.state.revoked), len(self.state.issued))
+                previous = len(self.state.issued)
+                with self.assertRaisesRegex(PrivateSourceError, reason):
+                    inspect(request)
+                self.assertEqual(len(self.state.issued), previous + 1)
+                self.assertEqual(self.state.revoked[-1], f"agent-source-secret-{self.state.serial}")
+                self.assertEqual(len(self.state.revoked), previous + 1)
 
 
 if __name__ == "__main__": unittest.main()

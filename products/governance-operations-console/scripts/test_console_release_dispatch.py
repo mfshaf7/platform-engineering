@@ -209,24 +209,31 @@ class NativeDispatchTests(unittest.TestCase):
 
     def test_corrupt_prepared_command_cannot_dispatch_after_process_restart(self):
         record=self.record();record["command"]["input"]["values"]["reason"]="Corrupted"
-        with self.assertRaises(release.ReleaseError):self.dispatch(record)
+        with self.assertRaises(release.ReleaseError) as rejected:
+            self.dispatch(record)
+        self.assertEqual(rejected.exception.code, "release_approval_invalid")
         self.assertEqual(self.github.calls,[])
 
     def test_stale_main_or_missing_human_approval_prevents_dispatch(self):
         self.github.main = "f" * 40
-        with self.assertRaises(release.ReleaseError):
-            self.dispatch(self.record())
+        record = self.record()
+        with self.assertRaises(release.ReleaseError) as rejected:
+            self.dispatch(record)
+        self.assertEqual(rejected.exception.code, "release_source_changed")
         self.github.main = PE
         self.github.environment["protection_rules"] = []
-        with self.assertRaises(release.ReleaseError):
-            self.dispatch(self.record())
+        record = self.record()
+        with self.assertRaises(release.ReleaseError) as rejected:
+            self.dispatch(record)
+        self.assertEqual(rejected.exception.code, "release_approval_gate_missing")
         self.assertFalse(any(method == "POST" for method, _, _ in self.github.calls))
 
     def test_wrong_run_identity_cannot_be_claimed_as_original_progress(self):
         record = self.dispatch(self.record())
         self.github.run["actor"] = {"id": 777}
-        with self.assertRaises(release.ReleaseError):
+        with self.assertRaises(release.ReleaseError) as rejected:
             self.refresh(record)
+        self.assertEqual(rejected.exception.code, "release_run_binding_invalid")
 
     def test_workflow_success_and_open_pr_are_not_terminal_release_success(self):
         record = self.dispatch(self.record())
@@ -283,8 +290,9 @@ class NativeDispatchTests(unittest.TestCase):
     def test_changed_journal_values_are_rejected_before_any_provider_read(self):
         record = self.record()
         record["release"]["values"]["reason"] = "Tampered"
-        with self.assertRaises(release.ReleaseError):
+        with self.assertRaises(release.ReleaseError) as rejected:
             self.refresh(record)
+        self.assertEqual(rejected.exception.code, "release_journal_binding_invalid")
         self.assertEqual(self.github.calls, [])
 
     def test_cancel_targets_only_original_in_flight_run_and_retains_effect_uncertainty(self):
@@ -301,10 +309,11 @@ class NativeDispatchTests(unittest.TestCase):
         env.update({"RELEASE_" + key.upper(): value for key, value in body["inputs"].items() if key not in {"console_request_id", "console_intent"}})
         self.assertEqual(workflow.guard("runtime", env)["command_id"], record["command"]["command_id"])
         for key, value in [("GITHUB_ACTOR", "mfshaf7"), ("GITHUB_SHA", "f" * 40), ("GITHUB_RUN_ATTEMPT", "2"), ("RELEASE_REASON", "$(touch /tmp/untrusted)")]:
-            with self.subTest(key=key), self.assertRaises(ValueError):
+            reason = "Workflow inputs differ" if key == "RELEASE_REASON" else "request binding differs"
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
                 workflow.guard("runtime", {**env, key: value})
         self.assertIsNone(workflow.guard("runtime", {"GITHUB_ACTOR": "mfshaf7"}))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "requires a native intent"):
             workflow.guard("runtime", {"GITHUB_ACTOR": "mfshaf7-governed-releases[bot]"})
 
     def test_all_workflows_keep_protection_and_avoid_input_shell_interpolation(self):
@@ -365,10 +374,12 @@ class NativeIdentityTests(unittest.TestCase):
 
     def test_broader_permissions_or_other_numeric_repository_are_rejected(self):
         self.client.permissions = {**identity.PERMISSIONS, "administration":"write"}
-        with self.assertRaises(identity.IdentityError): self.commission()
+        with self.assertRaisesRegex(identity.IdentityError, "installation permissions"):
+            self.commission()
         self.client.permissions = copy.deepcopy(identity.PERMISSIONS)
         self.client.repository_id = 77
-        with self.assertRaises(identity.IdentityError): self.commission()
+        with self.assertRaisesRegex(identity.IdentityError, "unadmitted repository"):
+            self.commission()
         self.assertFalse(identity.bundle_path(self.policy).exists())
         self.assertEqual(len(self.revoked), 1)  # Rejected issued token is retired.
 
@@ -386,18 +397,29 @@ class NativeIdentityTests(unittest.TestCase):
             if token==previous:raise identity.IdentityError("network unavailable")
             revoke(token)
         with patch.object(self.client, "revoke_token", side_effect=uncertain):
-            with self.assertRaises(identity.IdentityError): self.commission()
+            with self.assertRaisesRegex(identity.IdentityError, "network unavailable"):
+                self.commission()
         self.assertEqual(identity.credential(self.policy)["token"], previous)
 
     def test_expiry_permission_and_security_changes_withhold_credential(self):
         self.commission()
         value = identity.private_json(identity.bundle_path(self.policy))
-        for edit in [lambda v:v.update(expires_at=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()), lambda v:v.update(permissions={"actions":"write"}), lambda v:v.update(security_digest="sha256:"+"d"*64)]:
-            changed = copy.deepcopy(value); edit(changed); identity.atomic_json(identity.bundle_path(self.policy), changed)
-            with self.assertRaises(identity.IdentityError): identity.credential(self.policy)
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        for field, replacement, reason in [
+            ("expires_at", expired, "expired"),
+            ("permissions", {"actions": "write"}, "binding is stale"),
+            ("security_digest", "sha256:" + "d" * 64, "binding is stale"),
+        ]:
+            with self.subTest(field=field):
+                changed = copy.deepcopy(value)
+                changed[field] = replacement
+                identity.atomic_json(identity.bundle_path(self.policy), changed)
+                with self.assertRaisesRegex(identity.IdentityError, reason):
+                    identity.credential(self.policy)
         identity.atomic_json(identity.bundle_path(self.policy), value)
         identity.bundle_path(self.policy).chmod(0o644)
-        with self.assertRaises(identity.IdentityError): identity.credential(self.policy)
+        with self.assertRaisesRegex(identity.IdentityError, "bundle permissions"):
+            identity.credential(self.policy)
 
     def test_unselected_connection_is_not_a_core_startup_dependency(self):
         self.policy["governed_release"]["permitted"] = False

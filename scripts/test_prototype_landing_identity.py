@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stderr
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -227,6 +229,7 @@ class PrototypeLandingIdentityTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(1, result.returncode)
+        self.assertIn("source contract at /identity", result.stderr)
         self.assertNotIn("administration", result.stdout + result.stderr)
 
     def test_commission_proves_exact_installation_without_secret_evidence(self) -> None:
@@ -246,21 +249,24 @@ class PrototypeLandingIdentityTests(unittest.TestCase):
         self.assertEqual(1, self.state.revocations)
 
     def test_provider_scope_and_permission_mismatches_fail_closed(self) -> None:
-        for mode in (
-            "wrong-owner",
-            "wrong-owner-id",
-            "wrong-installation-owner",
-            "all-repositories",
-            "overprivileged",
-            "events",
-            "suspended",
-            "wrong-repository-id",
-            "extra-repository",
+        for mode, reason in (
+            ("wrong-owner", "app owner does not match"),
+            ("wrong-owner-id", "app owner does not match"),
+            ("wrong-installation-owner", "installation owner does not match"),
+            ("all-repositories", "must select repositories explicitly"),
+            ("overprivileged", "installation permissions do not match"),
+            ("events", "must not subscribe to events"),
+            ("suspended", "installation is suspended"),
+            ("wrong-repository-id", "repository id does not match"),
+            ("extra-repository", "token repository scope does not match"),
         ):
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode), redirect_stderr(io.StringIO()) as errors:
                 self.state.mode = mode
-                self.assertEqual(1, module.main(self.identity_args("commission")))
-                self.state.mode = "ok"
+                try:
+                    self.assertEqual(1, module.main(self.identity_args("commission")))
+                    self.assertIn(reason, errors.getvalue())
+                finally:
+                    self.state.mode = "ok"
 
     def test_deployment_projection_is_bounded_and_fail_closed(self) -> None:
         contract = module.load_contract(module.DEFAULT_CONTRACT)

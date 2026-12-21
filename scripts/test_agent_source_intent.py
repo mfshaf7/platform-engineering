@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -170,7 +171,7 @@ class SourceIntentTests(unittest.TestCase):
 
     def test_selected_organization_repository_without_canonical_admission_cannot_issue(self):
         self.organization_source()
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "outside the approved Agent source installation"):
             self.operate()
         self.assertEqual(self.state.issued, [])
 
@@ -183,13 +184,21 @@ class SourceIntentTests(unittest.TestCase):
                 intake["repos"]["sample-owner"] = {"status": status,
                     "provider_repository": yaml.safe_load(snapshot.inventory)["repos"]["sample-owner"]["provider_repository"]}
                 snapshot = intents.identity.replace(snapshot, intake=yaml.safe_dump(intake).encode())
-                with self.assertRaises(intents.identity.IdentityError):
+                with self.assertRaisesRegex(intents.identity.IdentityError, "provider identity is reused"):
                     self.operate(inventory_reader=lambda: snapshot)
                 self.assertEqual(self.state.issued, [])
 
     def test_canonical_provider_binding_lineage_and_lifecycle_must_match(self):
         self.organization_source()
-        for mode in ("suspended", "retired", "provider-id", "lineage", "missing-source-digest", "duplicate-retired", "schema"):
+        for mode, reason in [
+            ("suspended", "outside the approved Agent source installation"),
+            ("retired", "outside the approved Agent source installation"),
+            ("provider-id", "exact Platform provider coordinates"),
+            ("lineage", "active Inventory with canonical promotion"),
+            ("missing-source-digest", "active Inventory with canonical promotion"),
+            ("duplicate-retired", "provider identity is reused"),
+            ("schema", "does not match its reviewed schema"),
+        ]:
             with self.subTest(mode=mode):
                 snapshot = admission_snapshot()
                 inventory = yaml.safe_load(snapshot.inventory)
@@ -207,7 +216,7 @@ class SourceIntentTests(unittest.TestCase):
                 else:
                     inventory["schema_version"] = 3
                 snapshot = intents.identity.replace(snapshot, inventory=yaml.safe_dump(inventory).encode())
-                with self.assertRaises(intents.identity.IdentityError):
+                with self.assertRaisesRegex(intents.identity.IdentityError, reason):
                     self.operate(inventory_reader=lambda: snapshot)
                 self.assertEqual(self.state.issued, [])
 
@@ -246,7 +255,7 @@ class SourceIntentTests(unittest.TestCase):
                 inventory["repos"]["sample-owner"]["posture"] = "suspended"
                 snapshot = intents.identity.replace(snapshot, inventory=yaml.safe_dump(inventory).encode())
             return snapshot
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "outside the approved Agent source installation"):
             self.operate(inventory_reader=reader)
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.state.issued, [])
@@ -359,23 +368,33 @@ class SourceIntentTests(unittest.TestCase):
         ):
             wrong = deepcopy(self.value)
             wrong["source_intent"][key] = changed
-            with self.subTest(key=key), self.assertRaises(intents.identity.IdentityError):
+            reason = ("already bound to another approved source intent" if key == "intent_id"
+                      else "intent identity is already bound")
+            with self.subTest(key=key), self.assertRaisesRegex(intents.identity.IdentityError, reason):
                 self.operate("renew", value=wrong, command=f"command:changed:{key}")
         self.assertEqual(len(self.state.issued), 1)
 
     def test_bad_scope_subject_and_provider_inputs_fail_before_mint(self):
         cases = [
-            ("purpose", "trusted-bootstrap"), ("caller_id", "other"), ("operator_id", "other"),
-            ("repository", "mfshaf7/unadmitted"), ("repository_id", 1), ("installation_id", 1),
-            ("branch", "main"), ("fetched_base", "main"), ("human_reviewer_id", "agent-gary"),
-            ("expires_at", "2026-10-18T00:00:00"), ("repository_id", True),
-            ("subject", {"kind": "delivery", "work_item_ref": "prototype:fake", "snapshot_digest": "sha256:" + "a" * 64}),
-            ("subject", {"kind": "prototype", "work_item_ref": "work-item-1298"}),
+            ("purpose", "trusted-bootstrap", "cannot authorize trusted bootstrap"),
+            ("caller_id", "other", "caller or operator binding"),
+            ("operator_id", "other", "caller or operator binding"),
+            ("repository", "mfshaf7/unadmitted", "outside the approved Agent source installation"),
+            ("repository_id", 1, "exact Platform provider coordinates"),
+            ("installation_id", 1, "exact Platform provider coordinates"),
+            ("branch", "main", "allowed non-default branch"),
+            ("fetched_base", "main", "exact Git commit"),
+            ("human_reviewer_id", "agent-gary", "human reviewer"),
+            ("expires_at", "2026-10-18T00:00:00", "timezone-qualified"),
+            ("repository_id", True, "provider coordinates are invalid"),
+            ("subject", {"kind": "delivery", "work_item_ref": "prototype:fake",
+                         "snapshot_digest": "sha256:" + "a" * 64}, "Delivery subject is invalid"),
+            ("subject", {"kind": "prototype", "work_item_ref": "work-item-1298"}, "Prototype subject fields"),
         ]
-        for key, changed in cases:
+        for key, changed, reason in cases:
             self.value = source_input()
             self.value["source_intent"][key] = changed
-            with self.subTest(key=key, changed=changed), self.assertRaises(intents.identity.IdentityError):
+            with self.subTest(key=key, changed=changed), self.assertRaisesRegex(intents.identity.IdentityError, reason):
                 self.operate()
         self.assertEqual(self.state.issued, [])
 
@@ -419,7 +438,7 @@ class SourceIntentTests(unittest.TestCase):
             before_issue()
             raise OSError("simulated process loss")
         with patch.object(intents.identity, "deliver_locked", side_effect=lose_during_issue):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "simulated process loss"):
                 self.operate()
         with self.assertRaisesRegex(intents.identity.IdentityError, "outcome uncertain"):
             self.operate()
@@ -540,7 +559,7 @@ class SourceIntentTests(unittest.TestCase):
                 raise OSError("injected projection failure")
             return original_write(path, payload)
         with patch.object(intents.identity, "write_json_atomic", side_effect=fail_projection):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "injected projection failure"):
                 self.operate()
         self.assertEqual(len(self.state.issued), 1)
         # Existing issuer attempts provider revocation on projection failure.
@@ -563,8 +582,9 @@ class SourceIntentTests(unittest.TestCase):
         target = state.with_suffix(".retained")
         state.rename(target)
         state.symlink_to(target)
-        with self.assertRaises(OSError):
+        with self.assertRaises(OSError) as denied:
             self.operate("renew", command="command:credential:symlink")
+        self.assertEqual(denied.exception.errno, errno.ELOOP)
 
     def test_command_replay_cannot_change_action_or_subject(self):
         self.value = source_input()
@@ -573,7 +593,7 @@ class SourceIntentTests(unittest.TestCase):
             self.operate("revoke")
         changed = deepcopy(self.value)
         changed["source_intent"]["subject"]["snapshot_digest"] = "sha256:" + "c" * 64
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "intent identity is already bound"):
             self.operate(value=changed)
         self.assertEqual(len(self.state.issued), 1)
 
@@ -608,15 +628,15 @@ class SourceIntentTests(unittest.TestCase):
         next_value["source_intent"].update({"intent_id": "source-intent:sample:2", "branch": "feature/recovery-2",
                                           "source_start_digest": "sha256:" + "c" * 64,
                                           "supersedes_intent_digest": first["source_intent_digest"]})
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "already bound to another approved source intent"):
             self.operate(value=next_value, command="command:next:premature")
         self.operate("revoke", command="command:first:revoke")
         next_value["source_intent"]["supersedes_intent_digest"] = "sha256:" + "f" * 64
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "already bound to another approved source intent"):
             self.operate(value=next_value, command="command:next:wrong-predecessor")
         next_value["source_intent"]["supersedes_intent_digest"] = first["source_intent_digest"]
         next_value["source_intent"]["subject"]["work_item_ref"] = "work-item-1300"
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "already bound to another approved source intent"):
             self.operate(value=next_value, command="command:next:wrong-subject")
         self.assertEqual(len(self.state.issued), 1)
 
@@ -708,7 +728,8 @@ class BootstrapSourceIntentTests(unittest.TestCase):
     def test_native_namespace_or_record_change_cannot_authorize_a_bootstrap_token(self):
         snapshot = self.native_source()
         wrong = intents.identity.replace(snapshot, instance_id="another-installation")
-        with self.assertRaises(intents.identity.IdentityError): self.operate(inventory_reader=lambda: wrong)
+        with self.assertRaisesRegex(intents.identity.IdentityError, "internal source eligibility"):
+            self.operate(inventory_reader=lambda: wrong)
         self.assertEqual(self.state.issued, [])
         changed = deepcopy(snapshot)
         changed.source_authority["record_ref"]["version"] += 1
@@ -717,12 +738,13 @@ class BootstrapSourceIntentTests(unittest.TestCase):
         def reader():
             calls.append(True)
             return snapshot if len(calls) == 1 else changed
-        with self.assertRaises(intents.identity.IdentityError): self.operate(inventory_reader=reader)
+        with self.assertRaisesRegex(intents.identity.IdentityError, "does not bind its exact current internal record"):
+            self.operate(inventory_reader=reader)
         self.assertEqual(self.state.issued, [])
 
     def test_native_proposed_snapshot_cannot_be_used_for_ordinary_source(self):
         snapshot = self.native_source()
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "requires current active internal Inventory"):
             intents.identity.contract_from_record_snapshot(intents.identity.load_contract(self.args().contract), snapshot)
 
     def verification_source(self):
@@ -748,21 +770,31 @@ class BootstrapSourceIntentTests(unittest.TestCase):
 
     def test_active_verification_rejects_stale_inventory_suspended_owner_or_other_paths(self):
         from agent_source_bootstrap import validate_subject, contract_from_snapshot
-        for mutation in ("stale", "suspended", "guidance", "workflow", "intake"):
+        contract = intents.identity.load_contract(intents.identity.DEFAULT_CONTRACT)
+        for mutation in ("stale", "suspended"):
             with self.subTest(mutation=mutation):
                 snapshot = self.verification_source()
                 subject = self.value["source_intent"]["subject"]
-                if mutation == "stale": subject["inventory_entry_ref"]["digest"] = "sha256:" + "0" * 64
-                if mutation == "suspended":
+                if mutation == "stale":
+                    subject["inventory_entry_ref"]["digest"] = "sha256:" + "0" * 64
+                else:
                     inventory = yaml.safe_load(snapshot.inventory)
                     inventory["repos"]["sample-owner"].update(posture="suspended", lifecycle="suspended")
                     snapshot = intents.identity.replace(snapshot, inventory=yaml.safe_dump(inventory).encode())
-                if mutation == "guidance": subject["allowed_paths"] = ["AGENTS.md"]
-                if mutation == "workflow": subject.update(allowed_paths=[".github/workflows/validate.yaml"], workflow_write=True, workflow_approval_ref="operator:bad-grant")
-                if mutation == "intake": subject["intake_entry_ref"] = dict(subject["inventory_entry_ref"])
-                with self.assertRaises(intents.identity.IdentityError):
-                    validate_subject(subject)
-                    contract_from_snapshot(intents.identity.load_contract(intents.identity.DEFAULT_CONTRACT), snapshot, self.value["source_intent"])
+                validate_subject(subject)
+                with self.assertRaisesRegex(intents.identity.IdentityError, "current active source-only Inventory"):
+                    contract_from_snapshot(contract, snapshot, self.value["source_intent"])
+
+        self.verification_source()
+        subject = self.value["source_intent"]["subject"]
+        validate_subject(subject)
+        for path in ("AGENTS.md", ".github/workflows/validate.yaml"):
+            with self.subTest(path=path), self.assertRaisesRegex(intents.identity.IdentityError, "trusted owner-control files"):
+                validate_subject({**subject, "allowed_paths": [path]})
+        with self.assertRaisesRegex(intents.identity.IdentityError, "workflow permission"):
+            validate_subject({**subject, "workflow_write": True, "workflow_approval_ref": "operator:bad-grant"})
+        with self.assertRaisesRegex(intents.identity.IdentityError, "cannot borrow Intake authority"):
+            validate_subject({**subject, "intake_entry_ref": dict(subject["inventory_entry_ref"])})
 
     def test_bootstrap_uses_the_same_exact_issuer_but_a_separately_marked_four_permission_projection(self):
         snapshot = self.bootstrap_source()
@@ -806,7 +838,7 @@ class BootstrapSourceIntentTests(unittest.TestCase):
         with self.assertRaisesRegex(intents.identity.IdentityError, "subject kind"):
             self.operate(inventory_reader=lambda: snapshot)
         self.value["source_intent"]["subject"] = source_input()["source_intent"]["subject"]
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "outside the approved Agent source installation"):
             self.operate(inventory_reader=lambda: snapshot)
         self.assertEqual(self.state.issued, [])
 
@@ -818,7 +850,7 @@ class BootstrapSourceIntentTests(unittest.TestCase):
             self.operate(inventory_reader=lambda: snapshot)
         subject["workflow_approval_ref"] = "operator:fixture-workflows-grant"
         self.state.workflow_granted = False
-        with self.assertRaises(intents.identity.IdentityError):
+        with self.assertRaisesRegex(intents.identity.IdentityError, "workflow maintenance permission"):
             self.operate(inventory_reader=lambda: snapshot)
         self.assertEqual(self.state.issued, [])
         self.state.workflow_granted = True
@@ -843,7 +875,14 @@ class BootstrapSourceIntentTests(unittest.TestCase):
         self.assertEqual(len(self.state.issued), 1)
 
     def test_bootstrap_refuses_status_security_provider_and_finite_path_substitution(self):
-        for mode in ("out-of-scope", "security", "control-owner", "entry-version", "provider", "inventory", "retired", "duplicate"):
+        invalid = "requires current proposed or admitted"
+        for mode, reason in [
+            ("out-of-scope", invalid), ("security", invalid), ("control-owner", invalid),
+            ("entry-version", invalid), ("provider", invalid),
+            ("inventory", "cannot replace current or retired Inventory"),
+            ("retired", "cannot replace current or retired Inventory"),
+            ("duplicate", "shared by another proposed owner"),
+        ]:
             with self.subTest(mode=mode):
                 snapshot = self.bootstrap_source()
                 intake, inventory = yaml.safe_load(snapshot.intake), yaml.safe_load(snapshot.inventory)
@@ -859,7 +898,8 @@ class BootstrapSourceIntentTests(unittest.TestCase):
                 else:
                     intake["repos"]["duplicate"] = deepcopy(entry)
                 snapshot = intents.identity.replace(snapshot, intake=yaml.safe_dump(intake).encode(), inventory=yaml.safe_dump(inventory).encode())
-                with self.assertRaises(intents.identity.IdentityError): self.operate(inventory_reader=lambda: snapshot)
+                with self.assertRaisesRegex(intents.identity.IdentityError, reason):
+                    self.operate(inventory_reader=lambda: snapshot)
                 self.assertEqual(self.state.issued, [])
         snapshot = self.bootstrap_source()
         self.value["source_intent"]["subject"]["allowed_paths"].append("app/arbitrary-code.js")

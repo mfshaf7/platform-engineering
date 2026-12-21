@@ -90,12 +90,12 @@ class GatewayRuntimeTests(unittest.TestCase):
         target.write_text("Must remain unchanged")
         ledger = self.audit_root / "audit-ledger.jsonl"
         ledger.symlink_to(target)
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(OSError, "regular file"):
             prepare_audit_ledger(self.audit_root)
         self.assertEqual(target.read_text(), "Must remain unchanged")
         ledger.unlink()
         ledger.mkdir()
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(OSError, "regular file"):
             prepare_audit_ledger(self.audit_root)
 
     def test_rendered_gateway_admits_only_probe_and_composed_oos(self) -> None:

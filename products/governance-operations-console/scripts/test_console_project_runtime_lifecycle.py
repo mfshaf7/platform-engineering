@@ -419,7 +419,7 @@ class ProjectPreviewTests(unittest.TestCase):
                 self.assertEqual(headers.get_all("Set-Cookie"), ["project=allowed; Path=/"])
                 self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
                 self.assertNotIn("X-Test-Unsafe", headers)
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "loopback origin"):
                     preview.expose("sha256:" + "a" * 64, "run-1", target, embedding_origin="http://localhost:3317/*")
                 preview.expose("sha256:" + "a" * 64, "run-1", target, embedding_origin="http://localhost:3317")
                 _, _, headers = request(host, **{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate"})
@@ -553,11 +553,11 @@ class ProjectSandboxTests(unittest.TestCase):
     def test_different_projects_get_disjoint_namespaces_and_generic_commands_are_denied(self):
         other = ProjectSandbox("sha256:" + "c" * 64, "project-operation:" + "b" * 64, self.recipe)
         self.assertNotEqual(self.sandbox.namespace, other.namespace)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "build workload"):
             self.sandbox.build_pod("arbitrary", ".")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "repository-relative"):
             self.sandbox.build_pod("node-api", "../secret")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "owner-qualified build volume"):
             self.sandbox.runtime_pod("static", artifact_claim="arbitrary-pvc")
 
     def test_resume_accepts_native_empty_rule_projection_and_rejects_broadened_policy(self):

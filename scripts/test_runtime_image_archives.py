@@ -82,7 +82,8 @@ class ArchiveTests(unittest.TestCase):
                      patch.object(integrity, 'command', return_value=('REF TYPE DIGEST\n' + other + ' type ' + other.split('@')[1] + '\n').encode()):
                     policy = {'namespaces': ['devint-proof'], 'repositories': ['docker.io/example/tool'], 'automatic_repair': True}
                     if phase == 'importing-archive':
-                        with self.assertRaises(integrity.IntegrityError): integrity.admitted_inventory(policy)
+                        with self.assertRaisesRegex(integrity.IntegrityError, "interrupted repair has missing image metadata"):
+                            integrity.admitted_inventory(policy)
                     else:
                         assets, _ = integrity.admitted_inventory(policy)
                         self.assertEqual({ref for ref, _ in assets}, {other, reference} if phase == 'attempted' else {other})
@@ -92,25 +93,32 @@ class ArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'image.tar'; path.write_bytes(body)
             integrity.verify_archive(path, reference)
-            with self.assertRaises(integrity.IntegrityError):
+            with self.assertRaisesRegex(integrity.IntegrityError, "does not bind the exact original reference"):
                 integrity.verify_archive(path, reference.replace('example/tool', 'another/tool'))
 
     def test_altered_missing_foreign_platform_duplicate_and_traversal_denied(self):
-        for options in ({'corrupt_layer': True}, {'omit_layer': True}, {'architecture': 'arm64'},
-                        {'extra': 'index.json'}, {'extra': '../escape'}):
+        for options, reason in [
+            ({"corrupt_layer": True}, "archive blob digest mismatch"),
+            ({"omit_layer": True}, "archive is incomplete or invalid"),
+            ({"architecture": "arm64"}, "archive platform mismatch"),
+            ({"extra": "index.json"}, "invalid OCI archive member"),
+            ({"extra": "../escape"}, "invalid OCI archive member"),
+        ]:
             with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
                 reference, body = fixture(**options)
                 path = Path(directory) / 'image.tar'; path.write_bytes(body)
-                with self.assertRaises(integrity.IntegrityError):
+                with self.assertRaisesRegex(integrity.IntegrityError, reason):
                     integrity.verify_archive(path, reference)
 
     def test_archive_and_directory_symlinks_denied(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(integrity, 'STATE', Path(directory)):
             reference, body = fixture(); original = Path(directory) / 'original'; original.write_bytes(body)
             link = Path(directory) / 'alias'; link.symlink_to(original)
-            with self.assertRaises(integrity.IntegrityError): integrity.verify_archive(link, reference)
+            with self.assertRaisesRegex(integrity.IntegrityError, "unsafe or oversized image archive"):
+                integrity.verify_archive(link, reference)
             (Path(directory) / 'verified-archives').symlink_to(Path(directory))
-            with self.assertRaises(integrity.IntegrityError): integrity.archive_path(reference)
+            with self.assertRaisesRegex(integrity.IntegrityError, "unsafe image archive directory"):
+                integrity.archive_path(reference)
 
     def test_repair_with_upstream_unavailable_keeps_original_before_removal(self):
         reference, body = fixture()
@@ -145,9 +153,10 @@ class ArchiveTests(unittest.TestCase):
                 calls.append(args)
                 raise integrity.IntegrityError('compressed original is unavailable')
             with patch.object(integrity, 'command', side_effect=command), patch.object(integrity, 'baseline'), \
-                 patch.object(integrity, 'image_users', return_value=[]), self.assertRaises(integrity.IntegrityError):
+                 patch.object(integrity, 'image_users', return_value=[]), \
+                 self.assertRaisesRegex(integrity.IntegrityError, "compressed original is unavailable"):
                 integrity.repair(reference, [reference], {'config':'id'}, Path(directory)/'incident.json')
-            self.assertFalse(any(c[3:5] == ['images','rm'] for c in calls))
+            self.assertEqual([c[3:5] for c in calls], [["images", "export"]])
             self.assertFalse((Path(directory)/'incident.json').exists())
 
     def test_fresh_baseline_uses_retained_original_when_native_content_and_upstream_are_unavailable(self):
@@ -173,12 +182,16 @@ class ArchiveTests(unittest.TestCase):
             with patch.object(integrity, 'command', side_effect=command), patch.object(integrity, 'baseline'), \
                  patch.object(integrity, 'image_users', return_value=[]), \
                  patch.object(integrity.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
-                 self.assertRaises(integrity.IntegrityError):
+                 self.assertRaisesRegex(integrity.IntegrityError, "import interrupted"):
                 integrity.repair(reference, [reference], {'config':'id','chain':'chain'}, incident)
             self.assertEqual(json.loads(incident.read_text())['phase'], 'importing-archive')
-            with patch.object(integrity, 'command') as command, self.assertRaises(integrity.IntegrityError):
+            with (
+                patch.object(integrity, 'command') as command,
+                self.assertRaisesRegex(integrity.IntegrityError, "already consumed its repair attempt"),
+            ):
                 integrity.repair(reference, [reference], {'config':'id'}, incident)
             command.assert_not_called()
+            self.assertEqual(json.loads(incident.read_text())["phase"], "importing-archive")
 
     def test_missing_metadata_resumes_only_before_the_single_archive_import(self):
         reference, body = fixture()
@@ -200,7 +213,7 @@ class ArchiveTests(unittest.TestCase):
                         assets,_=integrity.admitted_inventory({'namespaces':[],'repositories':['docker.io/example/tool'],'automatic_repair':True})
                         self.assertEqual(assets,[(reference,[])])
                     else:
-                        with self.assertRaises(integrity.IntegrityError):
+                        with self.assertRaisesRegex(integrity.IntegrityError, "interrupted repair has missing image metadata"):
                             integrity.admitted_inventory({'namespaces':[],'repositories':['docker.io/example/tool'],'automatic_repair':True})
                 if phase=='attempted':
                     with patch.object(integrity,'admitted_inventory',return_value=([(reference,[])],[])), \

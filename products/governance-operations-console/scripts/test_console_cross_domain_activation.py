@@ -133,7 +133,14 @@ class CrossDomainActivationTests(unittest.TestCase):
             self.policy["owners"]["wgcf"]["revision"],
             self.policy["authority"]["workspace_governance_revision"],
         ])
-        completed = activation.subprocess.CompletedProcess([], 0, stdout=review, stderr="")
+        authority = self.policy["authority"]
+        approved = f"{authority['security_revision']}:{authority['security_review_ref']}"
+        read_review = ["git", "-C", "/security", "show", approved]
+
+        def read(command, **kwargs):
+            output = review if command == read_review else ""
+            return activation.subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
         with (
             patch.object(activation, "operator", return_value="operator"),
             patch.object(activation, "require_revision"),
@@ -141,9 +148,13 @@ class CrossDomainActivationTests(unittest.TestCase):
             patch.object(activation, "require_manifest"),
             patch.object(activation, "require_clean_platform_source"),
             patch.object(activation, "repo_path", return_value=Path("/security")),
-            patch.object(activation, "run", return_value=completed),
+            patch.object(activation, "run", side_effect=read) as commands,
         ):
             activation.validate(self.policy)
+            commands.assert_any_call(read_review)
+            review = review.replace(architecture["predecessor"]["uri"], "missing")
+            with self.assertRaisesRegex(activation.ActivationError, "architecture packet"):
+                activation.validate(self.policy)
 
     def test_console_source_minimum_records_the_exact_selected_head(self) -> None:
         policy = {

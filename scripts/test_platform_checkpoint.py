@@ -117,7 +117,7 @@ class Checkpoint(unittest.TestCase):
         state = dict(history={}, times={})
         state["pending"] = item = dict(id="primary", kind="work", at=70)
         with patch.object(b, "verify", side_effect=RuntimeError("corrupt")), patch.object(b, "restic") as cmd:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "corrupt"):
                 b.complete({}, item, state, self.root)
             cmd.assert_not_called()
             self.assertIn("pending", state)
@@ -207,7 +207,7 @@ class Checkpoint(unittest.TestCase):
             self.assertEqual(b.git(out,*args),git(*args))
         self.assertEqual((out/"new file").read_bytes(),b"\x00data")
         self.assertEqual(os.readlink(out/"link"),"edit")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "destination must be new"):
             restore(dest,"main",out)
 
 
@@ -283,13 +283,17 @@ class VolumeExport(unittest.TestCase):
     def test_invalid_volume_never_starts_export(self):
         unlisted = [dict(metadata=dict(namespace="demo"), spec=dict(
             volumes=[dict(persistentVolumeClaim=dict(claimName="new"))]))]
-        for pods, pvs in ((unlisted, self.pvs), ([], self.pvs[:-1]), ([], self.pvs+self.pvs[-1:])):
-            with self.assertRaises(RuntimeError):
+        for pods, pvs, reason in [
+            (unlisted, self.pvs, "needs backup enrollment"),
+            ([], self.pvs[:-1], "invalid or missing local volume"),
+            ([], self.pvs + self.pvs[-1:], "invalid or missing local volume"),
+        ]:
+            with self.assertRaisesRegex(RuntimeError, reason):
                 b.volume_plan(self.c, pods, pvs)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "duplicate volume enrollment"):
             b.volume_plan(dict(self.c, volumes=self.c["volumes"]*2), [], self.pvs)
         self.pvs[-1]["spec"]["local"]["path"] += "/../elsewhere"
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "invalid or missing local volume"):
             b.volume_plan(self.c, [], self.pvs)
         with patch.object(b, "run") as call:
             b.export_volumes(self.c, {}, self.root)

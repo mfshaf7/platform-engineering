@@ -151,6 +151,16 @@ environment writer, and checks the real Console route mode. It does not enable
 an owner, mutate a publication or copy stale environment values. Recovery and
 rollback remain part of the same complete-runtime command.
 
+## Reviewing recovery and release tests
+
+Start from a known working case. For a failed repair, verify the saved state
+and the next allowed action after a reload. For a refused release, check the
+specific reason and verify no unauthorized request went out. Prefer stable
+error codes. Where the API supplies only a message, match the smallest
+distinctive part. In an isolated test copy, substitute a different failure
+or skip the guard and verify that the intended assertion fails. Never run
+these fault checks on a deployed service.
+
 ## Console frontend artifact
 
 `console_profile_requests.py`, `console_observation_refresh.py` and

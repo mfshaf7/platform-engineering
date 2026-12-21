@@ -515,12 +515,15 @@ class GenerationRetirementTest(unittest.TestCase):
             generation_retirement_module,
             "load_ed25519_public_key",
             side_effect=load_then_replace,
-        ):
+        ) as load_key:
             generation_retirement_module.verify_receipt_attestation(
                 receipt,
                 manifest,
                 self.receipt_public_key,
             )
+
+        load_key.assert_called_once_with(self.receipt_public_key)
+        self.assertEqual(self.receipt_public_key.read_bytes(), replacement_public_key.read_bytes())
 
     def test_verify_rejects_an_unpinned_signature_encoding_contract(self) -> None:
         manifest, retirement_digest = self.issue()

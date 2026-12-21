@@ -92,7 +92,7 @@ class DefinitionTests(unittest.TestCase):
                     target = target[key]
                 target[parts[-1]] = value
                 self.write(changed)
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "identity definition violates"):
                     validate_definition(self.path)
         self.write(self.source)
         result = validate_definition(self.path)

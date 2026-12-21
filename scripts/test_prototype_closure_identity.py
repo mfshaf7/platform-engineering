@@ -61,7 +61,7 @@ class PrototypeClosureIdentityTests(unittest.TestCase):
                 target[parts[-1]] = value
                 path = self.root / "changed.yaml"
                 path.write_text(yaml.safe_dump(changed, sort_keys=False))
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "identity definition violates"):
                     module.validate_definition(path)
 
     def test_runtime_projection_binds_platform_evidence_and_owner_readback(self) -> None:

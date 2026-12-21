@@ -215,7 +215,7 @@ class TaskRoutingTests(unittest.TestCase):
         before = self.configuration.snapshot()
         model = before["configuration"]["models"][self.ids["cloud"]]
         self.backends["cloud"].failure = ProviderUnavailable
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "Synthetic provider outcome"):
             self.command("model.register", {"backend_id": "cloud", "model": "cloud"})
         self.assertEqual(self.configuration.snapshot(), before)
         outcome = self.configuration.outcome(self.ids["cloud"], model)
@@ -388,10 +388,15 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(len(self.backends["cloud"].calls), calls)
 
     def test_unsupported_effort_task_and_model_permissions_are_rejected(self):
-        for mutate in [lambda x: x["primary"].update(effort="ultra"),
-                       lambda x: x["primary"].update(model_id="unregistered")]:
-            route = self.route(); mutate(route)
-            with self.assertRaises(ConfigurationError): self.save(route)
+        for mutation, expected in [
+            ({"effort": "ultra"}, "effort-not-supported"),
+            ({"model_id": "unregistered"}, "model-not-registered"),
+        ]:
+            route = self.route()
+            route["primary"].update(mutation)
+            with self.assertRaises(ConfigurationError) as rejected:
+                self.save(route)
+            self.assertEqual(rejected.exception.code, expected)
         self.configuration.backends["cloud"]["allowed_tasks"] = []
         with self.assertRaisesRegex(ConfigurationError, "data scope"):
             self.save(self.route())
@@ -473,10 +478,12 @@ class TaskRoutingTests(unittest.TestCase):
         initial = self.configuration.snapshot()
         self.save(self.route())
         self.assertEqual(self.configuration.snapshot(initial["revision"])["configuration"], initial["configuration"])
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             self.command("backend.remove", {"backend_id": "cloud"})
-        with self.assertRaises(ConfigurationError):
+        self.assertEqual(rejected.exception.code, "backend-in-use")
+        with self.assertRaises(ConfigurationError) as rejected:
             self.command("model.remove", {"model_id": self.ids["cloud"]})
+        self.assertEqual(rejected.exception.code, "model-not-registered")
         self.save(None)
         self.command("model.remove", {"model_id": self.ids["cloud"]})
         self.command("backend.remove", {"backend_id": "cloud"})
@@ -568,8 +575,10 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertGreater(rollback["revision"], chosen["revision"])
         self.assertEqual(self.configuration.snapshot()["configuration"]["default"], self.route())
         self.configuration.backends["cloud"]["allowed_tasks"] = []
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             self.command("routing.rollback", {"revision": chosen["revision"]})
+        self.assertEqual(rejected.exception.code, "task-not-admitted")
+        self.assertEqual(self.configuration.snapshot()["revision"], rollback["revision"])
         # The current journal remains readable and a safe repair is possible.
         self.save(self.route("local"))
 
@@ -610,7 +619,9 @@ class CodexTransportTests(unittest.TestCase):
                 backend = CodexBackend(executable=root / "unused", executable_digest="0" * 64,
                     account=SimpleNamespace(project=projection))
                 with self.subTest(failure_phase=failure_phase), patch("model_management.CodexAdapter", Adapter):
-                    with self.assertRaises(BlockingIOError):
+                    reason = ("Synthetic failure after dispatch" if failure_phase == "dispatch"
+                              else "Synthetic account exit after dispatch")
+                    with self.assertRaisesRegex(BlockingIOError, reason):
                         backend.adapter({"model": "synthetic"}, "high", {"timeout_seconds": 1}).invoke(
                             input_payload={}, output_schema={}, prompt_version="synthetic", system_prompt="synthetic")
                     self.assertEqual(calls, ["dispatched"])
@@ -671,14 +682,18 @@ for line in sys.stdin:
             self.assertEqual(result.output, {"ok": True})
             self.assertIsNone(result.model_digest)
             self.assertEqual(result.runtime_version, "sandbox-codex/1")
-            for mode, error in [("tool", ProviderIntegrityError), ("invalid", ProviderOutputInvalid),
-                                ("wrong-thread", ProviderIntegrityError), ("unknown", ProviderCompletionUnknown)]:
-                with self.subTest(mode=mode), self.assertRaises(error):
+            for mode, error, reason in [
+                ("tool", ProviderIntegrityError, "requested an action"),
+                ("invalid", ProviderOutputInvalid, "task schema"),
+                ("wrong-thread", ProviderIntegrityError, "another turn"),
+                ("unknown", ProviderCompletionUnknown, "completion is unknown"),
+            ]:
+                with self.subTest(mode=mode), self.assertRaisesRegex(error, reason):
                     adapter.invoke(input_payload={"mode": mode}, system_prompt="Synthetic transport test", prompt_version="test",
                                    output_schema={"type": "object", "properties": {"ok": {"type": "boolean", "const": True}},
                                                   "required": ["ok"], "additionalProperties": False})
-            with self.assertRaises(ProviderIntegrityError):
-                bad = CodexAdapter(executable=executable, executable_digest="0" * 64, home=home, model="cloud", effort="high")
+            bad = CodexAdapter(executable=executable, executable_digest="0" * 64, home=home, model="cloud", effort="high")
+            with self.assertRaisesRegex(ProviderIntegrityError, "executable integrity"):
                 bad.invoke(input_payload={}, output_schema={}, system_prompt="", prompt_version="test")
 
 
@@ -718,9 +733,10 @@ class ProviderAccountTests(unittest.TestCase):
             self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
             self.version += 1  # Another accepted owner update wins first.
             changed = json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "different-synthetic-token"}}).encode()
-            with self.assertRaises(ProviderUnavailable): persist(changed)
+            with self.assertRaisesRegex(ProviderUnavailable, "account custody is unavailable"):
+                persist(changed)
         self.assertEqual(self.value["account"]["tokens"]["access_token"], "synthetic-account-token")
-        with self.assertRaises(ProviderIntegrityError):
+        with self.assertRaisesRegex(ProviderIntegrityError, "dedicated managed ChatGPT account"):
             self.account.validate_account(b'{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic"}')
 
     def login_service(self, complete=True):
@@ -758,15 +774,17 @@ class ProviderAccountTests(unittest.TestCase):
         self.assertIsNone(result["user_code"])
         self.assertEqual(service.start(command_id="login:original", backend_id="codex", actor="operator:test"), result)
         self.assertEqual(self.version, 1)
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             service.read(command_id="login:original", actor="operator:other")
+        self.assertEqual(rejected.exception.code, "login-forbidden")
 
     def test_cancel_does_not_persist_account_or_restart_the_original_login(self):
         service = self.login_service(complete=False)
         service.start(command_id="login:original", backend_id="codex", actor="operator:test")
         self.wait_login(service, "waiting-for-operator")
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             service.start(command_id="login:second", backend_id="codex", actor="operator:test")
+        self.assertEqual(rejected.exception.code, "login-busy")
         service.cancel(command_id="login:original", actor="operator:test")
         result = self.wait_login(service, "cancelled")
         self.assertIsNone(self.value)
@@ -841,7 +859,7 @@ class OllamaNativeControlsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProviderOutputInvalid, "task byte limit"):
                     adapter.invoke(**kwargs)
                 state["inventory_padding"] = 1_000_001
-                with self.assertRaises(ProviderUnavailable):
+                with self.assertRaisesRegex(ProviderUnavailable, "backend catalogue is unavailable"):
                     backend.metadata("synthetic")
                 self.assertEqual(state["chats"], 2, "Oversize metadata must fail before chat.")
         finally:
@@ -870,14 +888,14 @@ class OllamaNativeControlsTests(unittest.TestCase):
         limits = {"timeout_seconds": 2, "max_output_tokens": 64}
         kwargs = {"input_payload": {"synthetic": True}, "output_schema": PROBE_SCHEMA,
                   "system_prompt": "Synthetic bounded verification", "prompt_version": "test"}
-        with self.assertRaises(ProviderIntegrityError):
+        with self.assertRaisesRegex(ProviderIntegrityError, "model identity or native effort"):
             backend.adapter(a, "unsupported-name", limits).invoke(**kwargs)
         result = []
         thread = threading.Thread(target=lambda: result.append(backend.adapter(a, "high", limits).invoke(**kwargs)))
         thread.start()
         try:
             self.assertTrue(entered.wait(2))
-            with self.assertRaises(ProviderBusy):
+            with self.assertRaisesRegex(ProviderBusy, "concurrency limit reached"):
                 backend.adapter(b, "low", limits).invoke(**kwargs)
         finally:
             release.set(); thread.join(timeout=3)

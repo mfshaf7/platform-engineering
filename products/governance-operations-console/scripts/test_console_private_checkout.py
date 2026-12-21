@@ -80,19 +80,28 @@ class PrivateCheckoutTests(unittest.TestCase):
         self.assertNotIn("agent-source-secret", str(result))
 
     def test_stale_authority_arbitrary_paths_and_linked_source_fail_before_token_issuance(self):
-        for mutate in (lambda v: v.update(destination="/another/path"), lambda v: v.update(action="delete"),
-                       lambda v: v.update(branch="../escape"), lambda v: v["authority_ref"]["record_ref"].update(version=4)):
-            value = copy.deepcopy(self.value); mutate(value)
-            with self.assertRaises(PrivateSourceError): self.run_checkout(value=value)
+        invalid = "bounded checkout action"
+        for mutate, reason in [
+            (lambda v: v.update(destination="/another/path"), invalid),
+            (lambda v: v.update(action="delete"), invalid),
+            (lambda v: v.update(action="fetch", branch="../escape"), invalid),
+            (lambda v: v["authority_ref"]["record_ref"].update(version=4), "registration changed after"),
+        ]:
+            value = copy.deepcopy(self.value)
+            mutate(value)
+            with self.assertRaisesRegex(PrivateSourceError, reason):
+                self.run_checkout(value=value)
         self.assertEqual(self.state.issued, [])
         (self.workspace / ".worktrees").symlink_to(self.private, target_is_directory=True)
-        with self.assertRaises(PrivateSourceError): self.run_checkout()
+        with self.assertRaisesRegex(PrivateSourceError, "managed source directory"):
+            self.run_checkout()
         self.assertEqual(self.state.issued, []); self.assertEqual(self.calls, [])
 
     def test_changed_registration_and_failed_revoke_withhold_completion_and_preserve_existing_source(self):
         changed = copy.deepcopy(self.snapshot); changed.source_authority["record_ref"]["version"] += 1
         states = iter((self.snapshot, changed))
-        with self.assertRaises(PrivateSourceError): self.run_checkout(reader=lambda: next(states))
+        with self.assertRaisesRegex(PrivateSourceError, "changed while checkout"):
+            self.run_checkout(reader=lambda: next(states))
         target = checkout.source_location(self.workspace, self.snapshot)
         self.assertTrue((target / "README.md").is_file())
         self.assertEqual(len(self.state.revoked), 1)
@@ -116,7 +125,8 @@ class PrivateCheckoutTests(unittest.TestCase):
     def test_git_failure_revokes_credential_and_never_replaces_existing_checkout(self):
         self.run_checkout()
         before = len(self.state.issued)
-        with self.assertRaises(PrivateSourceError): self.run_checkout()
+        with self.assertRaisesRegex(PrivateSourceError, "originally absent empty destination"):
+            self.run_checkout()
         self.assertEqual(len(self.state.issued), before)
         original = self.execute
         def failed(*args, **kwargs): raise subprocess.CalledProcessError(1, "git", stderr=b"private source failure")

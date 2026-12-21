@@ -1129,6 +1129,29 @@ class CompleteRuntimeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 allowed()
 
+    def test_approved_lifecycle_binding_is_stable_across_first_start(self):
+        repository = runtime.validate_policy()["repository_provisioning"]
+        with tempfile.TemporaryDirectory() as root, patch.object(runtime, "REPOSITORY_STATE_ROOT", Path(root)):
+            def approved_settings():
+                return runtime.repository_lifecycle_environment(
+                    repository["oos"], repository["wgcf"], enabled=True)
+            before = approved_settings()
+            directory = Path(root) / "lifecycle"
+            self.assertFalse(directory.exists())
+            self.assertFalse(runtime.repository_history_available())
+            self.assertEqual(before["OOS_REPOSITORY_LIFECYCLE_ENABLED"], "true")
+            self.assertEqual(before["OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED"], "true")
+            # Only the approved service initializes the journal on the shared mount.
+            for child in ("repositories", "requests", "locks", "receipts"):
+                (directory / child).mkdir(parents=True)
+            self.assertTrue(runtime.repository_history_available())
+            self.assertEqual(approved_settings(), before)
+            (directory / "requests").rmdir()
+            (directory / "requests").symlink_to(directory / "repositories", target_is_directory=True)
+            self.assertFalse(runtime.repository_history_available())
+            readonly = runtime.repository_lifecycle_environment(repository["oos"], repository["wgcf"])
+            self.assertEqual(readonly["OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED"], "false")
+
     def test_repository_history_requires_existing_storage_and_has_no_write_access(self):
         repository = runtime.validate_policy()["repository_provisioning"]
         with tempfile.TemporaryDirectory() as root, patch.object(runtime, "REPOSITORY_STATE_ROOT", Path(root)):

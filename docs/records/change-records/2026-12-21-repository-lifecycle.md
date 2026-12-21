@@ -35,6 +35,9 @@ source authorization and the separate decision on the exact release.
 ## Root Cause
 
 The composed installation had no independently approved archive connection or matching release check.
+On the first startup, Platform also derived the history setting from folders
+before the approved workflow service created them. Readiness recomputed a
+different value after startup and rejected the running service.
 
 ## Source Changes
 
@@ -42,6 +45,9 @@ Check the selected organization, installation, single repository and exact
 permissions before supplying the dedicated credential. Require matching
 source reviews and the exact accepted release before enabling both services.
 Keep renewal on the existing account path and preserve the history mount.
+Use stable history settings for the approved writer from the first start,
+then verify its actual journal directories. When actions are off, require
+existing storage for reads and leave initialization to the writer.
 
 ## Artifact And Deployment Evidence
 
@@ -58,7 +64,9 @@ Never substitute a provisioning token or reset storage to recover access.
 
 ## Live Verification
 
-Pending the composed installation. Verify access scope, registration and
+The first activation failed its final history check after the workflow service
+initialized its empty store. A regression test reproduced the mismatch.
+Verify access scope, registration and
 provider state. Through the Console, archive only the designated disposable
 repository and restore it. Check both receipts and the final writable state.
 

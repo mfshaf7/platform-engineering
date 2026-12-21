@@ -629,6 +629,7 @@ class CrossDomainActivationTests(unittest.TestCase):
         )
         self.assertIn("WGCF_WORKSPACE_CONTINUITY_PROJECTION_ENABLED=true", set_env)
         self.assertIn("WGCF_REPOSITORY_CUSTODY_READINESS_ENABLED=true", set_env)
+        self.assertIn("WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED=false", set_env)
 
     def test_exact_security_binding_requires_current_packet_and_revisions(self) -> None:
         policy = self.catalog_policy
@@ -665,6 +666,9 @@ class CrossDomainActivationTests(unittest.TestCase):
                 patch.object(activation, "PRIVATE_ROOT", root / "private"),
                 patch.object(activation, "STATE_ROOT", root),
             ):
+                inactive = activation.write_private_env(policy, "o" * 40, "w" * 40)
+                self.assertNotIn("REPOSITORY_LIFECYCLE_POLICY_PROFILE_URI", inactive.read_text())
+                policy["repository_custody"]["lifecycle_enabled"] = True
                 path = activation.write_private_env(
                     policy,
                     "o" * 40,
@@ -674,6 +678,9 @@ class CrossDomainActivationTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertIn(f"GOVERNANCE_CONSOLE_OPERATOR_ID={policy['session']['operator_id']}", value)
             self.assertIn("GOVERNANCE_CONSOLE_SESSION_PROJECTION_PATH=", value)
+            self.assertIn("REPOSITORY_LIFECYCLE_POLICY_PROFILE_DIGEST=sha256:" + "1" * 64, value)
+            self.assertIn("REPOSITORY_LIFECYCLE_POLICY_PROFILE_URI=repo://workspace-governance/contracts/repository-custody.yaml", value)
+            self.assertNotIn("REPOSITORY_LIFECYCLE_INSTALLATION_TOKEN", value)
             self.assertIn(
                 "REPOSITORY_CUSTODY_POLICY_PROFILE_DIGEST=sha256:" + "1" * 64,
                 value,

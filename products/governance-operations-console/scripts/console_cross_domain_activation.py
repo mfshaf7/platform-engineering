@@ -345,7 +345,8 @@ def validate(policy: dict[str, Any]) -> None:
         }
         if (not isinstance(repository_custody, dict)
                 or not required_custody.issubset(repository_custody)
-                or set(repository_custody) - required_custody - {"credential_binding_ref"}):
+                or set(repository_custody) - required_custody - {"credential_binding_ref", "lifecycle_enabled"}
+                or type(repository_custody.get("lifecycle_enabled", False)) is not bool):
             raise ActivationError("the repository-custody runtime binding is invalid")
         for name in ("policy_profile_ref", "provisioning_credential_binding_ref", "credential_binding_ref"):
             if name == "credential_binding_ref" and name not in repository_custody:
@@ -451,6 +452,8 @@ def install_wgcf_binding(policy: dict[str, Any], secret: str) -> None:
         set_env.append("WGCF_WORKSPACE_CONTINUITY_PROJECTION_ENABLED=true")
     if policy.get("repository_custody", {}).get("wgcf_readiness_enabled") is True:
         set_env.append("WGCF_REPOSITORY_CUSTODY_READINESS_ENABLED=true")
+        enabled = policy["repository_custody"].get("lifecycle_enabled") is True
+        set_env.append("WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED=" + ("true" if enabled else "false"))
     kubectl(*set_env)
     kubectl("-n", ns, "rollout", "status", f"deployment/{owner['deployment']}", "--timeout=180s")
 
@@ -497,6 +500,11 @@ def wgcf_binding_present(policy: dict[str, Any]) -> bool:
             for item in environment
         )
     )
+    if policy.get("repository_custody"):
+        lifecycle = any(item.get("name") == "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED"
+                        and item.get("value") == "true" for item in environment)
+        if lifecycle != (policy["repository_custody"].get("lifecycle_enabled") is True):
+            return False
     return expected.issubset(observed) and continuity_enabled and repository_readiness_enabled
 
 
@@ -552,6 +560,11 @@ def write_private_env(policy: dict[str, Any], oos_secret: str, history_secret: s
             f"REPOSITORY_PROVISIONING_CREDENTIAL_BINDING_URI={credential_ref['uri']}",
             f"REPOSITORY_PROVISIONING_CREDENTIAL_BINDING_DIGEST={credential_ref['digest']}",
         ])
+        if repository_custody.get("lifecycle_enabled") is True:
+            values.extend([
+                f"REPOSITORY_LIFECYCLE_POLICY_PROFILE_URI={policy_ref['uri']}",
+                f"REPOSITORY_LIFECYCLE_POLICY_PROFILE_DIGEST={policy_ref['digest']}",
+            ])
         custody_ref = repository_custody.get("credential_binding_ref")
         if custody_ref is not None:
             values.extend([
@@ -1534,6 +1547,7 @@ def rollback(policy: dict[str, Any], *, remove_files: bool = False) -> Path:
         "WGCF_REPOSITORY_READINESS_CONTRACT_ROOT-",
         "WGCF_WORKSPACE_CONTINUITY_PROJECTION_ENABLED-",
         "WGCF_REPOSITORY_CUSTODY_READINESS_ENABLED-",
+        "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED-",
     )
     kubectl("-n", ns, "delete", "secret", WGCF_SECRET, "--ignore-not-found=true")
     kubectl("-n", ns, "rollout", "status", f"deployment/{owner['deployment']}", "--timeout=180s")

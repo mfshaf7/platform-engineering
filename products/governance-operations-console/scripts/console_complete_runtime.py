@@ -377,6 +377,55 @@ def security_authority(repo: Path, *, installed: bool) -> str:
     return revision
 
 
+LIFECYCLE_REVIEW = "docs/reviews/components/2026-12-21-repository-lifecycle.md"
+
+
+def reviewed_repository_lifecycle(review, decision, policy_ref, security_repo, security_revision):
+    """An optional source-bound approval uses the same release and Security authority as the Console."""
+    if not review.startswith("---\n"):
+        return False
+    header = yaml.safe_load(review.split("---", 2)[1])
+    grant = header.get("repository_lifecycle_activation") if isinstance(header, dict) else None
+    if grant is None or isinstance(grant, dict) and grant.get("status") == "revoked":
+        return False
+    revisions = decision["reviewed_revisions"]
+    if not isinstance(grant, dict) or grant != {
+        "status": "accepted",
+        "reviewed_revisions": revisions,
+        "reviewed_platform_tree": decision["reviewed_trees"]["platform-engineering"],
+        "review_ref": LIFECYCLE_REVIEW,
+    }:
+        raise RuntimeError("Repository lifecycle approval does not match this release")
+    source_review = _git_file(security_repo, security_revision, LIFECYCLE_REVIEW)
+    if "- decision: `approved-with-findings`" not in source_review:
+        raise RuntimeError("Repository lifecycle source approval is unavailable")
+    pinned = None
+    for repo, path, field in (
+        ("operator-orchestration-service", "contracts/repository-lifecycle/manifest.json", "runtime_activation"),
+        ("workspace-governance-control-fabric", "contracts/repository-custody/manifest.json", "lifecycle_activation"),
+    ):
+        manifest = json.loads(_git_file(repo_path(repo), revisions[repo], path))
+        activation = manifest.get(field, {})
+        evidence = activation.get("security_review", {})
+        authority = manifest.get("authority", {})
+        if (activation.get("enabled") is not True
+                or activation.get("allowed_runtime_profile") != "dev-integration"
+                or activation.get("active_capabilities") != ["archive-provider", "unarchive-provider"]
+                or authority.get("uri") != policy_ref["uri"]
+                or "sha256:" + authority.get("sha256", "") != policy_ref["digest"]
+                or evidence.get("decision") != "approved-with-findings"
+                or evidence.get("repo") != "security-architecture"
+                or evidence.get("path") != LIFECYCLE_REVIEW
+                or not re_full_commit(evidence.get("commit"))
+                or evidence.get("content_sha256") != hashlib.sha256(source_review.encode()).hexdigest()
+                or pinned is not None and pinned != evidence):
+            raise RuntimeError("Repository lifecycle sources do not share the exact approved boundary")
+        pinned = evidence
+    if _git_file(security_repo, pinned["commit"], LIFECYCLE_REVIEW) != source_review:
+        raise RuntimeError("Repository lifecycle review changed after source approval")
+    return True
+
+
 def resolve_security_decision(policy: dict[str, Any], *, installed: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     security = policy["security"]
     security_repo = repo_path(security["owner_repo"])
@@ -504,13 +553,18 @@ def resolve_security_decision(policy: dict[str, Any], *, installed: bool = False
     native_selection=console_release_identity.resolve_selection(policy,decision,native_review)
     # The current authoritative content has already passed every gate above.
     # An unrelated owner-record index update must not invalidate that decision.
+    lifecycle_enabled = reviewed_repository_lifecycle(
+        review, decision, expected_policy_ref, security_repo, security_revision,
+    )
     acceptance_revision = security_acceptance_anchor(security_repo, security_revision, [
+        *([LIFECYCLE_REVIEW] if lifecycle_enabled else []),
         security["decision_ref"], security["review_ref"], repository["security_review_ref"],
         policy["source_realization"]["security_review_ref"],
         *([native_review_ref] if native_selection["security_accepted"] else []),
     ])
     resolved = json.loads(json.dumps(policy))
     resolved["governed_release"] = native_selection
+    resolved["repository_lifecycle_enabled"] = lifecycle_enabled
     resolved["security"].update({
         "status": "accepted",
         "decision_uri": f"security-architecture://git/{acceptance_revision}/{security['decision_ref']}",
@@ -605,6 +659,7 @@ def resolved_activation_policy(policy: dict[str, Any]) -> dict[str, Any]:
             **({"credential_binding_ref": policy["repository_custody"]["credential_binding_ref"]}
                if policy.get("repository_custody") else {}),
             "wgcf_readiness_enabled": True,
+            **({"lifecycle_enabled": True} if policy.get("repository_lifecycle_enabled") is True else {}),
         },
         "prototype_preview": {
             "owner_repo_root": str(RECORD_AUTHORITY_ROOT / "workspace-prototype-studio"),
@@ -1552,6 +1607,26 @@ def secret_environment(name, keys):
         "name": name, "key": key}}} for key in sorted(keys)]
 
 
+def repository_lifecycle_environment(repository_oos, repository_wgcf, *, enabled=False):
+    """Keep the existing journal readable when writes are off. Never create empty history on lookup."""
+    directory = REPOSITORY_STATE_ROOT / "lifecycle"
+    history = all(path.is_dir() and not path.is_symlink() for path in (
+        directory, directory / "repositories", directory / "requests",
+    ))
+    return {
+        "OOS_REPOSITORY_LIFECYCLE_STATE_ROOT": repository_oos["state_mount_path"] + "/lifecycle",
+        "OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED": "true" if history else "false",
+        # Provisioning approval does not confer archive authority.
+        "OOS_REPOSITORY_LIFECYCLE_ENABLED": "true" if enabled else "false",
+        "WGCF_REPOSITORY_LIFECYCLE_BASE_URL": (
+            f"http://{repository_wgcf['service']}."
+            f"{repository_wgcf['namespace_pattern'].replace('{operator}', operator())}:"
+            f"{repository_wgcf['port']}"
+        ),
+        "WGCF_REPOSITORY_LIFECYCLE_CALLER_ID": repository_wgcf["caller_id"],
+    }
+
+
 def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str, *, collect=None) -> None:
     ns = namespace(policy)
     runtime = policy["runtime"]
@@ -1650,6 +1725,8 @@ def apply_kubernetes_binding(policy: dict[str, Any], gateway: str, secret: str, 
     environment.extend({"name": key, "valueFrom": None, "value": value} for key, value in {
         "OOS_REPOSITORY_CUSTODY_ENABLED": "true",
         "OOS_REPOSITORY_CUSTODY_STATE_ROOT": repository_oos["state_mount_path"],
+        **repository_lifecycle_environment(repository_oos, repository_wgcf,
+            enabled=policy.get("repository_lifecycle_enabled") is True),
         "WGCF_REPOSITORY_CUSTODY_BASE_URL": (
             f"http://{repository_wgcf['service']}."
             f"{repository_wgcf['namespace_pattern'].replace('{operator}', operator())}:"
@@ -1794,6 +1871,8 @@ def repository_provisioning_status(policy: dict[str, Any]) -> dict[str, Any]:
     expected_plain = {
         "OOS_REPOSITORY_CUSTODY_ENABLED": "true",
         "OOS_REPOSITORY_CUSTODY_STATE_ROOT": repository_oos["state_mount_path"],
+        **repository_lifecycle_environment(repository_oos, repository_wgcf,
+            enabled=policy.get("repository_lifecycle_enabled") is True),
         "WGCF_REPOSITORY_CUSTODY_CALLER_ID": repository_wgcf["caller_id"],
         "WGCF_REPOSITORY_CUSTODY_BASE_URL": (
             f"http://{repository_wgcf['service']}."
@@ -1831,6 +1910,9 @@ def repository_provisioning_status(policy: dict[str, Any]) -> dict[str, Any]:
         for container_item in wgcf_deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
         for item in container_item.get("env", [])
     }
+    if (wgcf_environment.get("WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED", {}).get("value") == "true") != (
+            policy.get("repository_lifecycle_enabled") is True):
+        raise RuntimeError("WGCF archive readiness differs from the reviewed release")
     if wgcf_environment.get("WGCF_REPOSITORY_CUSTODY_READINESS_ENABLED", {}).get("value") != "true":
         raise RuntimeError("WGCF repository-custody readiness is not active")
 
@@ -2312,6 +2394,11 @@ def remove_kubernetes_binding(policy: dict[str, Any]) -> list[str]:
         BINDINGS_ENV,
         "OOS_REPOSITORY_CUSTODY_ENABLED",
         "OOS_REPOSITORY_CUSTODY_STATE_ROOT",
+        "OOS_REPOSITORY_LIFECYCLE_STATE_ROOT",
+        "OOS_REPOSITORY_LIFECYCLE_HISTORY_ENABLED",
+        "OOS_REPOSITORY_LIFECYCLE_ENABLED",
+        "WGCF_REPOSITORY_LIFECYCLE_BASE_URL",
+        "WGCF_REPOSITORY_LIFECYCLE_CALLER_ID",
         "OOS_REPOSITORY_PROVISIONING_INSTALLATION_TOKEN",
         "WGCF_REPOSITORY_CUSTODY_BASE_URL",
         "WGCF_REPOSITORY_CUSTODY_CALLER_ID",

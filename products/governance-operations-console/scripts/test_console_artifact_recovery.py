@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import console_artifact_recovery as recovery
 
@@ -32,7 +32,7 @@ class RecoveryTests(unittest.TestCase):
                  patch.object(recovery, 'assert_idle'), patch.object(recovery, 'recover_images') as repair:
                 result = recovery.startup(root, None)
             self.assertEqual(result['status'], 'healthy')
-            helper.assert_called_once_with('check'); repair.assert_not_called()
+            helper.assert_called_once_with('check', before_start=ANY); repair.assert_not_called()
             current = recovery.journal(root)
             self.assertEqual(current['controllers'], previous['controllers'])
             self.assertEqual(current['state'], 'restored-awaiting-readiness')
@@ -71,7 +71,7 @@ class RecoveryTests(unittest.TestCase):
                 saved = recovery.journal(root)
                 recovery.save(root, json.loads(json.dumps(saved)))
                 self.assertIsNone(recovery.recheck_latched(root, None))
-            helper.assert_called_once_with('check')
+            helper.assert_called_once_with('check', before_start=ANY)
             # The persisted guard from an earlier boot permits one new check.
             saved['automatic_recheck']['attempted_boot_id'] = 'previous-boot'
             recovery.save(root, saved)
@@ -221,12 +221,253 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(recovery.journal(root)['state'], 'healthy')
             self.assertEqual(recovery.journal(root)['inspected_resume'], retained['inspected_resume'])
 
+    def test_windows_timeout_and_closed_connect_are_not_a_started_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.latch(root)
+            with patch.object(recovery, 'assert_idle'), patch.object(recovery, 'wait_for_bridge'), \
+                 patch.object(recovery, 'root_command', side_effect=self.connection(root, ['windows', 'ready'])):
+                proof = recovery.recheck_latched(root, None)
+            self.assertEqual(proof['checked_images'], 1)
+            self.assertEqual((root/'effects').read_text(), 'check')
+            self.assertEqual((root/'starts').read_text(), 'checkcheck')
+            self.assertEqual(recovery.journal(root)['state'], 'restored-awaiting-readiness')
+            self.assertIsNone(recovery.recheck_latched(root, None))
+
+    def test_owner_idle_rechecked_before_releasing_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.latch(root)
+            with patch.object(recovery, 'assert_idle', side_effect=[None, recovery.RecoveryDeferred('busy')]), \
+                 patch.object(recovery, 'wait_for_bridge'), \
+                 patch.object(recovery, 'root_command', side_effect=self.connection(root, ['offline', 'ready'])):
+                with self.assertRaises(recovery.RecoveryDeferred):
+                    recovery.recheck_latched(root, None)
+            self.assertFalse((root/'effects').exists())
+            self.assertIsNone(recovery.journal(root)['automatic_recheck']['attempted_boot_id'])
+
+    def test_missing_or_stale_install_is_distinct_from_a_connection_failure(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(recovery, 'root_command') as launch:
+            from types import SimpleNamespace
+            native = Path.lstat
+            def owned(path):
+                return SimpleNamespace(st_mode=native(path).st_mode, st_uid=0)
+            with patch.object(recovery, 'INSTALL', directory), patch.object(Path, 'lstat', owned):
+                with self.assertRaisesRegex(recovery.VerificationBlocked, 'install-integrity'):
+                    recovery.helper('check')
+                for name in ('runtime_artifact_integrity.py','policy.json'):
+                    (Path(directory)/name).write_text('stale')
+                with self.assertRaisesRegex(recovery.VerificationBlocked, 'install-integrity'):
+                    recovery.helper('confirm')
+                Path(directory).chmod(0o777)
+                with self.assertRaisesRegex(recovery.VerificationBlocked, 'unsafe integrity'):
+                    recovery.helper('check')
+            launch.assert_not_called()
+
+    def test_connection_failure_before_repair_never_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(recovery, 'root_command', side_effect=self.connection(root, ['offline'])), \
+                 patch.object(recovery, 'wait_for_bridge') as wait:
+                with self.assertRaises(recovery.VerificationBlocked):
+                    recovery.helper('repair')
+            wait.assert_not_called()
+            self.assertEqual((root/'starts').read_text(), 'repair')
+            self.assertFalse((root/'effects').exists())
+
+    def test_fragmentation_is_advisory_and_only_requests_memory_from_own_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = root / 'workspace-devint-example.service'
+            unit.mkdir()
+            (unit/'memory.stat').write_text('file 1073741824\nshmem 0\nfile_dirty 0\nfile_writeback 0\n')
+            (unit/'memory.reclaim').touch()
+            with patch.object(recovery, 'CGROUPS', root), patch.object(recovery, 'GROUP', root/'self'), \
+                 patch.object(recovery, 'BUDDY', root/'buddy'), patch.object(recovery.time, 'sleep') as pause:
+                self.assertFalse(recovery.fragmented())
+                low = 'Node 0, zone Normal 1 1 1 1 1 1 1 0 0 0 0\n'
+                (root/'buddy').write_text(low)
+                self.assertTrue(recovery.fragmented())
+                for member in ('0::/non-systemd', '0::/../'+unit.name, '0::/', '0:://'+unit.name):
+                    (root/'self').write_text(member)
+                    recovery.wait_for_bridge()
+                    self.assertEqual((unit/'memory.reclaim').read_text(), '')
+                    self.assertEqual(pause.call_count, 15)
+                    pause.reset_mock()
+                (root/'self').write_text('0::/'+unit.name)
+                recovery.wait_for_bridge()
+                self.assertEqual((unit/'memory.reclaim').read_text(), '134217728 swappiness=0')
+                (root/'buddy').write_text(low + low.replace('0 0 0 0','0 0 1 0'))
+                self.assertFalse(recovery.fragmented())
+                (unit/'memory.reclaim').write_text('')
+                pause.reset_mock()
+                recovery.wait_for_bridge()
+                self.assertEqual((unit/'memory.reclaim').read_text(),'')
+                pause.assert_called_once_with(2)
+
+    def test_reconnect_before_dispatch_runs_the_check_or_confirmation_once(self):
+        for action in ('check', 'confirm'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                commands = self.connection(root, ['offline', 'ready'])
+                with patch.object(recovery, 'root_command', side_effect=commands), \
+                     patch.object(recovery, 'wait_for_bridge') as wait:
+                    if action == 'check':
+                        result = recovery.startup(root, None)
+                    else:
+                        recovery.confirmed(root)
+                        result = recovery.journal(root)
+                self.assertEqual(result['checked_images'], 1)
+                self.assertEqual((root/'effects').read_text(), action)
+                self.assertEqual((root/'starts').read_text(), action * 2)
+                wait.assert_called_once_with()
+                self.assertNotIn('automatic_recheck', recovery.journal(root))
+
+    def connection(self, root, modes):
+        installed = patch.object(recovery, 'check_installation')
+        installed.start()
+        self.addCleanup(installed.stop)
+        # An actual pipe, process and start boundary. No Windows, root or image access.
+        import sys
+        program = """
+import json, os, sys, time
+from pathlib import Path
+root, mode, action, source, policy = sys.argv[1:]
+with open(root + '/starts', 'a') as f: f.write(action)
+if mode == 'offline': sys.exit(1)
+if mode == 'windows':
+    sys.stdout.buffer.write('Error code: Wsl/Service/0x8007274c'.encode('utf-16-le'))
+    sys.exit(1)
+if mode == 'stalled': time.sleep(8)
+if mode == 'denied':
+    print(json.dumps({'status':'operator-required','reason':'policy rejected'}))
+    sys.exit(1)
+if mode == 'noise':
+    print('unknown')
+    sys.exit(1)
+boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+identity = dict(boot_id=boot, helper_sha256=source, policy_sha256=policy)
+if mode == 'wrong': identity['helper_sha256'] = 'stale'
+print(json.dumps(dict(identity, status='ready', action=action)), flush=True)
+if sys.stdin.buffer.readline(6) != b'run\\n': sys.exit(2)
+with open(root + '/effects','a') as f: f.write(action)
+if mode == 'lost': sys.exit(1)
+if mode == 'foreign': identity['boot_id']='different'
+response = dict(identity, checked_monotonic=time.monotonic(), checked_references=['verified'],
+                checked_images=1, corrupt=[], pending_repairs=[], status='healthy', repaired=[])
+if mode == 'pending': response['pending_repairs']=[{'phase':'attempted', 'reference':'verified'}]
+if mode == 'mismatch': response.update(status='corrupt', corrupt=[dict(reference='another')])
+if mode == 'unexpected-repair': response.update(repaired=['verified'])
+if mode == 'failed':
+    print(json.dumps(dict(status='operator-required',reason='consumer unavailable')))
+    sys.exit(1)
+if mode == 'bad-count': response['checked_images']=0
+if mode == 'changed': response['policy_sha256']='stale'
+if mode == 'corrupt': response.update(status='corrupt', corrupt=[dict(reference='verified')])
+if mode == 'unknown': response['status']='unexpected-state'
+if mode == 'empty': response={}
+print(json.dumps(response))
+"""
+        chain = iter(modes)
+        def start(args):
+            self.assertIn('--await-start', args)
+            return [sys.executable, '-I', '-c', program, str(root), next(chain), args[-1],
+                    recovery.digest(recovery.SOURCE), recovery.digest(recovery.POLICY)]
+        return start
+
+    def test_no_command_or_automatic_recheck_on_untrusted_or_exhausted_connection(self):
+        for modes in (['offline', 'offline'], ['denied'], ['wrong'], ['noise']):
+            with self.subTest(modes=modes), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with patch.object(recovery, 'root_command', side_effect=self.connection(root, modes)), \
+                     patch.object(recovery, 'wait_for_bridge') as wait:
+                    with self.assertRaises(recovery.RecoveryError):
+                        recovery.startup(root, None)
+                self.assertEqual((root/'starts').read_text(), 'check' * len(modes))
+                self.assertFalse((root/'effects').exists())
+                self.assertEqual(wait.call_count, len(modes) - 1)
+                self.assertEqual(recovery.journal(root)['state'], 'operator-required')
+                self.assertNotIn('automatic_recheck', recovery.journal(root))
+
+    def test_lost_reply_cannot_repeat_an_operation_or_release_an_incident(self):
+        for action in ('check', 'repair', 'confirm'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with patch.object(recovery, 'root_command', side_effect=self.connection(root, ['lost'])), \
+                     patch.object(recovery, 'wait_for_bridge') as wait:
+                    with self.assertRaisesRegex(recovery.RecoveryError, 'outcome unknown'):
+                        if action == 'check':
+                            recovery.startup(root, None)
+                        elif action == 'confirm':
+                            recovery.save(root, {'state':'restored-awaiting-readiness','controllers':[{'uid':'saved'}]})
+                            recovery.confirmed(root)
+                        else:
+                            recovery.helper(action)
+                wait.assert_not_called()
+                self.assertEqual((root/'effects').read_text(), action)
+                if action != 'repair':
+                    self.assertNotIn('automatic_recheck', recovery.journal(root))
+                    self.assertEqual(recovery.journal(root)['state'], 'operator-required')
+                    if action == 'confirm':
+                        self.assertEqual(recovery.journal(root)['controllers'], [{'uid':'saved'}])
+
+    def test_connection_does_not_relax_image_proof_or_consumer_confirmation(self):
+        for mode in ('foreign', 'changed', 'bad-count', 'pending', 'corrupt', 'empty', 'unexpected-repair', 'failed'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with patch.object(recovery, 'root_command', side_effect=self.connection(root, [mode])):
+                    with self.assertRaises(recovery.RecoveryError):
+                        recovery.confirmed(root)
+                self.assertEqual((root/'effects').read_text(), 'confirm')
+                self.assertEqual(recovery.journal(root)['state'], 'operator-required')
+
+    def test_findings_outside_inventory_cannot_initiate_a_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(recovery, 'root_command', side_effect=self.connection(root, ['mismatch'])), \
+                 patch.object(recovery, 'recover_images') as repair:
+                with self.assertRaisesRegex(recovery.VerificationBlocked, 'outside verified inventory'):
+                    recovery.startup(root, None)
+            repair.assert_not_called()
+            self.assertNotIn('automatic_recheck', recovery.journal(root))
+
+    def test_changed_installation_at_reconnect_cannot_run_or_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(recovery, 'root_command', side_effect=self.connection(root, ['offline'])) as launch, \
+                 patch.object(recovery, 'check_installation', side_effect=[None, recovery.VerificationBlocked('changed')]), \
+                 patch.object(recovery, 'wait_for_bridge'):
+                with self.assertRaisesRegex(recovery.VerificationBlocked, 'changed'):
+                    recovery.helper('check')
+            self.assertEqual(launch.call_count, 1)
+            self.assertFalse((root/'effects').exists())
+
+    def test_a_reconnected_check_still_reports_corruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(recovery, 'root_command', side_effect=self.connection(root, ['offline','corrupt'])), \
+                 patch.object(recovery, 'wait_for_bridge'), patch.object(recovery, 'recover_images', return_value='repaired') as repair:
+                self.assertEqual(recovery.startup(root, None), 'repaired')
+                repair.assert_called_once()
+                self.assertEqual(repair.call_args.args[2]['corrupt'], [{'reference':'verified'}])
+
+    def test_timeout_before_permission_never_runs_the_stalled_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(recovery, 'root_command', side_effect=self.connection(root, ['stalled', 'ready'])), \
+                 patch.object(recovery, 'CONNECT_SECONDS', 1), patch.object(recovery, 'wait_for_bridge'):
+                recovery.startup(root, None)
+            self.assertEqual((root/'starts').read_text(), 'checkcheck')
+            self.assertEqual((root/'effects').read_text(), 'check')
+
     def test_corrupt_or_unknown_helper_result_cannot_be_confirmed_healthy(self):
-        for state in ('corrupt', 'unexpected-state'):
-            value = {'status': state, 'helper_sha256': recovery.digest(recovery.SOURCE), 'policy_sha256': recovery.digest(recovery.POLICY)}
-            reply = subprocess.CompletedProcess([], 0, json.dumps(value))
-            with self.subTest(state=state), patch.object(recovery.subprocess, 'run', return_value=reply), self.assertRaises(recovery.RecoveryError):
-                recovery.helper('confirm')
+        for state in ('corrupt', 'unknown'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with patch.object(recovery, 'root_command', side_effect=self.connection(root, [state])), \
+                     self.assertRaises(recovery.RecoveryError):
+                    recovery.helper('confirm')
+                self.assertEqual((root/'effects').read_text(), 'confirm')
 
     def test_root_invocation_matches_canonical_platform_host_not_an_assumed_distro(self):
         expected = recovery.yaml.safe_load((recovery.PRODUCT.parents[1] / 'ansible/group_vars/all/main.yml').read_text())['platform_windows_wsl_distro']

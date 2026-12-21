@@ -19,6 +19,9 @@ See [How scheduled renewal works](runbooks/operate-complete-runtime.md#how-sched
 for the release diagram, stop conditions, verification and recovery. The
 credential and health timers use a private copy of the approved Platform code.
 
+See [Startup integrity and connection recovery](runbooks/operate-complete-runtime.md#automatic-artifact-integrity-and-recovery)
+for the two installation checks, safe reconnection and rollback.
+
 ## Current Shape
 
 The current implementation extends the existing `dev-integration` session

@@ -7,6 +7,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import selectors
+import stat
 import subprocess
 import time
 import yaml
@@ -35,26 +37,180 @@ def root_command(arguments):
     host = yaml.safe_load((PRODUCT.parents[1] / 'ansible/group_vars/all/main.yml').read_text())
     if not isinstance(policy.get('distribution'), str) or policy['distribution'] != host.get('platform_windows_wsl_distro'):
         raise RecoveryError('integrity helper distribution differs from the admitted Platform host')
-    return [WSL, '-d', policy['distribution'], '-u', 'root', '--', *arguments]
+    return [WSL, '-d', policy['distribution'], '-u', 'root', '--exec', *arguments]
 
 
-def helper(action):
+# Keep the existing operation budget independent of the short connection deadline.
+CONNECT_SECONDS = 40
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+BUDDY = Path('/proc/buddyinfo')
+CGROUPS = Path('/sys/fs/cgroup')
+GROUP = Path('/proc/self/cgroup')
+
+
+class VerificationBlocked(RecoveryError):
+    """Lost or untrusted proof. Never schedule an automatic image recheck."""
+
+
+class NoConnection(Exception):
+    """The helper did not receive permission to begin."""
+
+
+def fragmented():
+    """Advisory only. A snapshot of free blocks cannot establish connectivity."""
+    try:
+        rows = BUDDY.read_text().splitlines()
+        return bool(rows) and all(len(row.split()) >= 12 and not any(
+            int(n) for n in row.split()[11:]) for row in rows)
+    except (OSError, ValueError):
+        return False
+
+
+def wait_for_bridge():
+    # Only the current login supervisor's own cache. Never traverse to a
+    # parent, the desktop, the build group, or the system memory controls.
+    if fragmented():
+        try:
+            line = GROUP.read_text().strip()
+            group = line.removeprefix('0::/')
+            directory = CGROUPS / group
+            if (line.startswith('0::/') and not Path(group).is_absolute() and '..' not in Path(group).parts
+                    and directory.name.startswith('workspace-devint-')
+                    and directory.name.endswith('.service') and directory.resolve() == directory):
+                stats = dict(line.split() for line in (directory / 'memory.stat').read_text().splitlines())
+                clean = int(stats['file']) - sum(int(stats[k]) for k in ('shmem', 'file_dirty', 'file_writeback'))
+                amount = min(128 << 20, clean // 2)
+                if amount >= 1 << 20:
+                    (directory / 'memory.reclaim').write_text(f'{amount} swappiness=0')
+        except (OSError, ValueError, KeyError):
+            pass  # unsupported kernel, partial reclaim or no delegation
+    for _ in range(15):
+        time.sleep(2)
+        if not fragmented():
+            break
+
+
+def identity():
+    try:
+        return dict(boot_id=BOOT_ID.read_text().strip(), helper_sha256=digest(SOURCE), policy_sha256=digest(POLICY))
+    except OSError:
+        raise VerificationBlocked('cannot establish the approved source and boot for integrity verification') from None
+
+
+def check_installation(expected):
+    directory = Path(INSTALL)
+    try:
+        for path in (directory, directory / SOURCE.name, directory / 'policy.json'):
+            info = path.lstat()
+            kind = stat.S_ISDIR if path == directory else stat.S_ISREG
+            if info.st_uid != 0 or info.st_mode & 0o022 or not kind(info.st_mode):
+                raise VerificationBlocked('unsafe integrity installation; inspect ownership and permissions')
+        if (digest(directory / SOURCE.name) == expected['helper_sha256']
+                and digest(directory / 'policy.json') == expected['policy_sha256']):
+            return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise VerificationBlocked('integrity installation unreadable; inspect the installation') from None
+    raise VerificationBlocked('missing or outdated integrity helper or policy; use the reviewed install-integrity procedure')
+
+
+def receive_ready(child):
+    # Do not block on an incomplete line. The root process has its own
+    # timeout and EOF without the exact release line cannot start an action.
+    deadline = time.monotonic() + CONNECT_SECONDS
+    data = b''
+    with selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        while b'\n' not in data and len(data) < 1024:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise NoConnection()
+            chunk = os.read(child.stdout.fileno(), 1024 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    # Windows diagnostics may be localized UTF-16. Only an empty channel or
+    # a native WSL failure before permission is eligible for reconnection.
+    if not data or (not data.startswith(b'{') and 'Wsl/'.encode('utf-16-le') in data):
+        raise NoConnection()
+    try:
+        result = json.loads(data)
+    except (ValueError, UnicodeError):
+        raise VerificationBlocked('invalid integrity handshake; inspect the installed helper and WSL connection') from None
+    if not isinstance(result, dict) or result.get('status') != 'ready':
+        raise VerificationBlocked('integrity helper rejected startup; inspect installed custody and policy')
+    return result
+
+
+def exchange(command, expected, action, before_start):
+    try:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise VerificationBlocked('cannot launch WSL; check the Windows executable and WSL integration') from None
+    with child:
+        try:
+            ready = receive_ready(child)
+            if ready != dict(expected, status='ready', action=action) or identity() != expected:
+                raise VerificationBlocked('integrity helper, policy, boot or action differs from reviewed startup')
+            if before_start is not None:
+                before_start()
+            # Past this point, even a broken pipe may follow an executed action.
+            output, _ = child.communicate(b'run\n', timeout=640)
+        except (OSError, subprocess.TimeoutExpired):
+            raise VerificationBlocked('integrity response lost; outcome unknown, inspect the retained evidence') from None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    try:
+        value = json.loads(output)
+    except (ValueError, UnicodeError):
+        raise VerificationBlocked('invalid integrity response; outcome unknown, inspect the retained evidence') from None
+    if not isinstance(value, dict) or value.get('status') not in ('healthy', 'corrupt') or child.returncode:
+        if child.returncode == 1 and isinstance(value, dict) and value.get('status') == 'operator-required' and isinstance(value.get('reason'), str):
+            raise RecoveryError(value['reason'][:400])
+        raise VerificationBlocked('integrity operation outcome unknown; inspect the retained evidence')
+    return value
+
+
+def helper(action, *, before_start=None):
     if action not in {'check', 'repair', 'confirm'}:
         raise RecoveryError('unsupported integrity helper action')
-    # Independently bounded root process, including if the WSL caller is lost.
-    command = root_command(['/usr/bin/timeout', '--kill-after=30s', '600s', '/usr/bin/python3', '-I',
-                            INSTALL + '/runtime_artifact_integrity.py', action])
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=640)
-        value = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        raise RecoveryError('integrity helper unavailable; use the reviewed install-integrity procedure') from None
-    if result.returncode or value.get('status') not in {'healthy', 'corrupt'}:
-        raise RecoveryError(value.get('reason', 'integrity check/repair failed'))
-    if value.get('helper_sha256') != digest(SOURCE) or value.get('policy_sha256') != digest(POLICY):
-        raise RecoveryError('installed integrity helper differs from accepted source; reinstall through the owner procedure')
+    expected = identity()
+    for attempt in range(2):
+        check_installation(expected)
+        command = root_command(['/usr/bin/timeout', '--kill-after=30s', '600s', '/usr/bin/python3', '-I',
+                                INSTALL + '/runtime_artifact_integrity.py', '--await-start', action])
+        try:
+            value = exchange(command, expected, action, before_start)
+            break
+        except NoConnection:
+            if attempt or action == 'repair':
+                raise VerificationBlocked('WSL connection unavailable before integrity work; check host memory and WSL') from None
+            print('Console startup: WSL connection unavailable before integrity work, reconnecting once', flush=True)
+            wait_for_bridge()
+    if any(value.get(key) != v for key, v in expected.items()) or identity() != expected:
+        raise VerificationBlocked('integrity result does not match this boot, reviewed helper and policy')
+    references = value.get('checked_references')
+    checked = value.get('checked_monotonic')
+    if (not isinstance(references, list) or not references or any(not isinstance(ref, str) or not ref for ref in references)
+            or len(set(references)) != len(references) or type(value.get('checked_images')) is not int
+            or value['checked_images'] != len(references) or type(checked) not in (int, float)
+            or not 0 <= time.monotonic() - checked <= 640 or not isinstance(value.get('pending_repairs'), list)
+            or not isinstance(value.get('corrupt'), list) or not isinstance(value.get('repaired'), list)
+            or (action != 'repair' and bool(value['corrupt']) != (value['status'] == 'corrupt'))):
+        raise VerificationBlocked('incomplete or inconsistent image integrity proof')
+    for group in ('pending_repairs', 'corrupt'):
+        if any(not isinstance(item, dict) or item.get('reference') not in references for item in value[group]):
+            raise VerificationBlocked('image finding outside verified inventory')
+    if ((action != 'repair' and value['repaired']) or any(ref not in references for ref in value['repaired'])
+            or (action == 'repair' and any(item['reference'] not in value['repaired'] for item in value['corrupt']))):
+        raise VerificationBlocked('unexpected or incomplete repair result')
     if action in {'repair', 'confirm'} and value['status'] != 'healthy':
-        raise RecoveryError('replacement/readiness verification still detects corruption; incident remains open')
+        raise VerificationBlocked('replacement/readiness verification still detects corruption; incident remains open')
+    if action == 'confirm' and value['pending_repairs']:
+        raise VerificationBlocked('consumer readiness remains unconfirmed for an open repair')
     return value
 
 
@@ -265,6 +421,8 @@ def frontend_restartable(revision):
 
 
 def remember_check_failure(root, exc):
+    if isinstance(exc, VerificationBlocked):
+        return False
     current = journal(root)
     if current['state'] != 'healthy':
         return False
@@ -293,7 +451,7 @@ def recheck_latched(root, run):
         retry = {**retry, 'attempted_boot_id': boot, 'result': 'checking'}
         save(root, {**current, 'automatic_recheck': retry})
         try:
-            report = helper('check')
+            report = helper('check', before_start=lambda: assert_idle(root, run))
             references = report.get('checked_references')
             if (report.get('status') != 'healthy' or report.get('corrupt') != []
                 or report.get('pending_repairs') != [] or report.get('boot_id') != boot
@@ -305,8 +463,13 @@ def recheck_latched(root, run):
                 or not isinstance(report.get('checked_monotonic'), (int, float))
                 or not 0 <= time.monotonic() - report['checked_monotonic'] <= 640):
                 raise RecoveryError('fresh verification does not prove complete healthy coverage without pending repairs')
+        except RecoveryDeferred:
+            # Work arrived while connecting. The helper never received a release.
+            save(root, current)
+            raise
         except RecoveryError as exc:
-            save(root, {**current, 'automatic_recheck': {**retry, 'result': 'blocked', 'reason': str(exc)}})
+            result = 'inspection-required' if isinstance(exc, VerificationBlocked) else 'blocked'
+            save(root, {**current, 'automatic_recheck': {**retry, 'result': result, 'reason': str(exc)}})
             return None
         save(root, {**current, 'state': 'restored-awaiting-readiness',
                     'automatic_recheck': {**retry, 'result': 'verified-awaiting-readiness', 'proof': report}})
@@ -378,7 +541,16 @@ def runtime_fault(run):
 
 
 def confirmed(root):
-    value = helper('confirm')
+    try:
+        value = helper('confirm')
+    except RecoveryError as exc:
+        current = journal(root)
+        # Preserve an explicit pending recovery when the helper reports that
+        # consumers are still starting. Never leave a stale healthy result.
+        if isinstance(exc, VerificationBlocked) or current['state'] == 'healthy':
+            current.pop('automatic_recheck', None)
+            save(root, {**current, 'state': 'operator-required', 'reason': str(exc)})
+        raise
     save(root, {**journal(root), 'state': 'healthy', 'checked_images': value['checked_images'], 'confirmed_at': time.time()})
     return value
 

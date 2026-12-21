@@ -11,6 +11,8 @@ not direct helper arguments.
 `console_artifact_recovery.py` connects the finite shared image checker to the
 existing lifecycle, owner locks, maintenance timer and retained supervisor. The
 frontend helper also rebuilds proven corrupt derived output once per incident.
+The checker must wait for a verified connection before touching image state.
+Only check and confirmation can reconnect once before permission.
 Use the [primary integrity procedure](../runbooks/operate-complete-runtime.md#automatic-artifact-integrity-and-recovery);
 do not expose direct helper arguments or add a daemon.
 

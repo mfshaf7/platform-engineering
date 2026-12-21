@@ -187,18 +187,58 @@ and reconnect. Existing durable request recovery still governs interrupted work.
 
 ## Automatic artifact integrity and recovery
 
-This extension is staged until exact Security acceptance. After accepted source
-landing, commission its root-owned finite helper once, then activate normally:
+After exact Platform and Security acceptance, install both reviewed copies
+from the approved Platform main checkout. Keep the existing recovery journal.
 
 ```bash
 make governance-console-complete-runtime ACTION=install-integrity
+bash scripts/install_dev_storage.sh
+cmp scripts/runtime_artifact_integrity.py /usr/local/lib/platform-engineering/runtime-integrity/runtime_artifact_integrity.py
+cmp scripts/runtime_artifact_integrity.py "$HOME/.local/state/platform-maintenance/storage/runtime_artifact_integrity.py"
 make governance-console-complete-runtime ACTION=activate
 ```
 
-Installation uses existing Windows/WSL administration; no containerd socket,
-credential, daemon or root arguments are exposed to Console/OOS/models. Admission
-is local namespace/repository scoped. Startup checks installed code/policy hashes
-against accepted source; updates require deliberate reviewed reinstallation.
+Stop at any failure and inspect the installation result, including the image
+report. The storage installer keeps its private comparison copy in sync.
+Installation uses the existing Windows/WSL administration path. The Console,
+OOS and models receive no containerd socket, root arguments or credentials.
+
+The initial inspection and final confirmation each open a WSL connection.
+The installed helper checks its location, file ownership and policy. It then
+reports the action, boot and code and policy digests, and waits for permission
+before touching state or images. The supervisor compares these against reviewed
+sources. The 40 second connection limit is separate from the existing 600
+second helper limit. A connection can fail even with free memory.
+
+```mermaid
+flowchart TD
+    A[Check installed files] --> B[Open WSL connection]
+    B --> C{Ready for this action and boot?}
+    C -->|Verified| D[Send one fixed acknowledgement]
+    C -->|Connection lost before permission| E{First connection for check or confirm?}
+    E -->|Yes| F[Wait 2 to 30 seconds and recheck installation]
+    F --> A
+    E -->|No| G[Stop and retain evidence]
+    C -->|Rejected or inconsistent| G
+    D --> H[Take existing lock and perform one action]
+    H -->|Reply lost or invalid| G
+    H -->|Verified result| I[Apply existing image and consumer checks]
+```
+
+When the kernel has no free blocks at order seven or above, the supervisor
+can ask its own service for at most 128 MiB of file cache, capped at half the
+estimated clean file cache. It skips unavailable or undelegated controls.
+That observation only guides the delay. Connection and verification results
+decide whether startup may proceed. No global cache drop or compaction is needed
+by this procedure. Never replay a repair or a request with an uncertain result.
+
+For a failed connection, check WSL responsiveness and memory pressure. For a
+missing or different helper, check the approved revision and both installed
+copies. For a rejected or lost result, use the inspection procedure below and
+compare the retained journal with the root evidence before resuming. A failed
+confirmation cannot establish health. For rollback, restore a previously
+accepted Platform and Security pair, repeat both installation steps and verify
+both copies before normal activation. Preserve the state and replacement guards.
 
 Startup checks unpacked image inventory/bytes against digest-verified OCI layers.
 Missing compressed layers may be fetched only from the exact public digest,
@@ -240,9 +280,10 @@ immutable image in coverage even if another version of that repository exists.
 An absent image with an uncertain import remains blocked rather than disappearing
 from the next scan.
 
-With reviewed `automatic_verification_resume` enabled, a failed image check
+With reviewed `automatic_verification_resume` enabled, an explicit image check failure
 that started from a healthy recovery journal records explicit eligibility for
-one verification attempt per boot. Startup and the existing maintenance timer
+one verification attempt per boot. Missing or untrusted proof never earns
+this eligibility. Startup and the existing maintenance timer
 reuse this same attempt guard; it is saved before checking and survives process
 loss. Busy owner work or Helm compensation defers the check without spending
 the attempt or discarding the original journal. A failed attempt stays blocked
@@ -1692,7 +1733,8 @@ flowchart TD
     G -->|Wait up to 5 minutes| G
     G -->|Deadline| R[Attempt failed. Retry under service limits]
     R --> S
-    G -->|Ready| I[Verify immutable runtime images]
+    G -->|Ready| Y[Connect and authorize inspection]
+    Y --> I[Verify immutable runtime images]
     I -->|Pass or verified recovery| P[Prepare model and workflow runtime]
     I -->|Unresolved| X[Retain evidence and apply recovery policy]
     P --> H[Check private gateway and start Platform provider]
@@ -1703,7 +1745,9 @@ flowchart TD
     M --> U[Delivery, OpenProject and workers]
     U --> L[Renew credentials and check owner bindings]
     L --> J[Start both backend connections and refresh frontend]
-    J --> Q[Verify live owners and publish core receipt]
+    J --> Z[Connect and confirm image and consumer recovery]
+    Z -->|Verified| Q[Verify live owners and publish core receipt]
+    Z -->|Unresolved| X
     Q --> N[Scheduled renewal and provider health checks]
     B --> O[Observation timer]
     O -->|Read service state| F

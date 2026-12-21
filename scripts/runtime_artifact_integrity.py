@@ -17,6 +17,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import signal
+import sys
 import ssl
 import stat
 import subprocess
@@ -788,9 +789,21 @@ def operate(action, policy):
     return report
 
 
+def await_start(action, reader, writer):
+    # A dropped WSL connection cannot start even inspection-view cleanup.
+    # The caller sends only a fixed acknowledgement, never a command.
+    ready = {'status': 'ready', 'action': action, 'helper_sha256': sha(Path(__file__)),
+             'policy_sha256': sha(INSTALL / 'policy.json'),
+             'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+    print(json.dumps(ready), file=writer, flush=True)
+    if reader.readline(5) != b'run\n':
+        raise IntegrityError('integrity operation was not released')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['check', 'repair', 'confirm'])
+    parser.add_argument('--await-start', action='store_true', required=True)
     args = parser.parse_args()
     def interrupted(*_):
         raise IntegrityError('integrity operation interrupted; preserve incident and inspect current state')
@@ -803,6 +816,7 @@ def main():
             if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
                 raise IntegrityError('unsafe installed helper/policy custody')
         policy = validate_admission(json.loads((INSTALL / 'policy.json').read_bytes()))
+        await_start(args.action, sys.stdin.buffer, sys.stdout)
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         if STATE.is_symlink() or STATE.stat().st_uid != 0 or stat.S_IMODE(STATE.stat().st_mode) & 0o077:
             raise IntegrityError('unsafe integrity state custody')

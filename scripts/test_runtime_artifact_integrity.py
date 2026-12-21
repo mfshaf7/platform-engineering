@@ -33,6 +33,49 @@ def archive(items):
 
 
 class IntegrityTests(unittest.TestCase):
+    def test_confirmation_requires_explicit_release_before_any_image_or_state_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'policy.json').write_text('{}')
+            for action in ('check', 'repair', 'confirm'):
+                for token in (b'', b'go\n', b'run', b'run-else\n', b'run\n'):
+                    with self.subTest(action=action, token=token), patch.object(integrity,'INSTALL',root), \
+                         patch('sys.stdout',new_callable=io.StringIO) as output:
+                        if token != b'run\n':
+                            with self.assertRaises(integrity.IntegrityError):
+                                integrity.await_start(action, io.BytesIO(token), output)
+                        else:
+                            integrity.await_start(action, io.BytesIO(token), output)
+                        self.assertEqual(json.loads(output.getvalue()), {
+                            'status':'ready','action':action,
+                            'helper_sha256':integrity.sha(Path(integrity.__file__)),
+                            'policy_sha256':integrity.sha(root/'policy.json'),
+                            'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip()})
+
+    def test_unreleased_entry_point_exits_before_lock_state_and_inspection(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / 'runtime_artifact_integrity.py'
+            program.write_bytes(Path(integrity.__file__).read_bytes())
+            policy = Path(integrity.__file__).parents[1] / 'products/governance-operations-console/runtime-integrity-policy.json'
+            (root / 'policy.json').write_bytes(policy.read_bytes())
+            native = Path.lstat
+            def owned(path):
+                return SimpleNamespace(st_mode=native(path).st_mode, st_uid=0)
+            for action in ('check', 'confirm', 'repair'):
+                with self.subTest(action=action), patch.object(integrity, '__file__', str(program)), \
+                     patch.object(integrity, 'INSTALL', root), patch.object(integrity, 'STATE', root / 'state'), \
+                     patch('os.geteuid', return_value=0), patch.object(Path, 'lstat', owned), \
+                     patch('sys.argv', [str(program), '--await-start', action]), patch('signal.signal'), \
+                     patch('sys.stdin', SimpleNamespace(buffer=io.BytesIO())), \
+                     patch('sys.stdout', new_callable=io.StringIO) as output, patch.object(integrity, 'operate') as operate:
+                    self.assertEqual(integrity.main(), 1)
+                    self.assertEqual([json.loads(line)['status'] for line in output.getvalue().splitlines()],
+                                     ['ready', 'operator-required'])
+                    self.assertFalse(integrity.STATE.exists())
+                    operate.assert_not_called()
+
     def test_healthy_bytes_keep_unfinished_repairs_visible_until_owner_confirmation(self):
         reference = 'docker.io/example/tool@sha256:' + 'a'*64
         for phase in ('closed', 'attempted', 'importing-archive', 'restored-awaiting-readiness'):

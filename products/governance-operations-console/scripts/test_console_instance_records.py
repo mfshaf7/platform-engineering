@@ -39,7 +39,7 @@ class InstanceBindingTests(unittest.TestCase):
 
     def test_linked_or_public_bindings_and_public_or_link_local_provider_destinations_are_denied(self):
         for gateway in ("8.8.8.8", "169.254.1.2", "127.0.0.1"):
-            with self.assertRaises(RuntimeError): records.prepare(self.policy, state_root=self.state, gateway=gateway, provider_secret="p" * 32, wgcf_port=38181)
+            with self.assertRaisesRegex(RuntimeError, "private CNI gateway"): records.prepare(self.policy, state_root=self.state, gateway=gateway, provider_secret="p" * 32, wgcf_port=38181)
         self.prepare(); original = self.state / "private/instance-installation.json"
         original.chmod(0o644)
         with self.assertRaisesRegex(RuntimeError, "original installation binding is invalid"): self.prepare()
@@ -67,7 +67,7 @@ class InstanceBindingTests(unittest.TestCase):
         def stale(args, **kwargs):
             calls.append(args)
             return SimpleNamespace(stdout="0015_product_publication (head)\n" if args[-1] == "current" else "")
-        with self.assertRaises(RuntimeError): records.bind(self.policy, state_root=self.state, operator="test", run=stale)
+        with self.assertRaisesRegex(RuntimeError, "migration as an ancestor"): records.bind(self.policy, state_root=self.state, operator="test", run=stale)
         self.assertTrue(all("apply" not in call for call in calls))
 
     def test_a_future_database_revision_is_accepted_only_after_positive_migration_ancestry(self):

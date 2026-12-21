@@ -102,10 +102,12 @@ class ConnectionTests(unittest.TestCase):
         for change in [lambda v: v['connections'].append(v['connections'][0]), lambda v: v['connections'][0]['grants'].update({'admin': {}}),
                        lambda v: v['connections'][0]['grants']['metadata'].update({'key_slot': '../outside'})]:
             original = json.loads(json.dumps(self.value)); change(self.value); self.write_selection()
-            with self.assertRaises(runtime.identity.IdentityError): runtime.selection(self.manager.path)
+            with self.assertRaisesRegex(runtime.identity.IdentityError, "connection selection is invalid"):
+                runtime.selection(self.manager.path)
             self.value = original
         self.write_selection(); self.manager.path.chmod(0o644)
-        with self.assertRaises(runtime.identity.IdentityError): runtime.selection(self.manager.path)
+        with self.assertRaisesRegex(runtime.identity.IdentityError, "selection permissions or size"):
+            runtime.selection(self.manager.path)
 
     def test_lifecycle_denies_all_repositories_before_issuing_authority(self):
         item = self.value["connections"][1]
@@ -124,7 +126,8 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(payload['connections'][1]['grants']['lifecycle']['repository_id'], '901')
         self.assertEqual(self.issued, 3)
         del self.value['connections'][1]['grants']['lifecycle']['repository']; self.write_selection()
-        with self.assertRaises(runtime.identity.IdentityError): runtime.selection(self.manager.path)
+        with self.assertRaisesRegex(runtime.identity.IdentityError, "connection selection is invalid"):
+            runtime.selection(self.manager.path)
 
 
 if __name__ == '__main__': unittest.main()

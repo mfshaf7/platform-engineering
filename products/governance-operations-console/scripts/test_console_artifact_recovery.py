@@ -18,7 +18,7 @@ class RecoveryTests(unittest.TestCase):
 
     def latch(self, root):
         with patch.object(recovery, 'helper', side_effect=recovery.RecoveryError('read unavailable')):
-            with self.assertRaises(recovery.RecoveryError):
+            with self.assertRaisesRegex(recovery.RecoveryError, 'read unavailable'):
                 recovery.startup(root, None)
         return recovery.journal(root)
 
@@ -37,7 +37,8 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(current['controllers'], previous['controllers'])
             self.assertEqual(current['state'], 'restored-awaiting-readiness')
             with patch.object(recovery, 'helper', side_effect=recovery.RecoveryError('owner not ready')):
-                with self.assertRaises(recovery.RecoveryError): recovery.confirmed(root)
+                with self.assertRaisesRegex(recovery.RecoveryError, 'owner not ready'):
+                    recovery.confirmed(root)
             self.assertEqual(recovery.journal(root), current)
             with patch.object(recovery, 'helper', return_value=self.healthy_report()): recovery.confirmed(root)
             self.assertEqual(recovery.journal(root)['state'], 'healthy')
@@ -83,7 +84,8 @@ class RecoveryTests(unittest.TestCase):
             root = Path(directory); previous = self.latch(root)
             with patch.object(recovery, 'assert_idle', side_effect=recovery.RecoveryDeferred('busy')), \
                  patch.object(recovery, 'helper') as helper:
-                with self.assertRaises(recovery.RecoveryDeferred): recovery.startup(root, None)
+                with self.assertRaisesRegex(recovery.RecoveryDeferred, 'busy'):
+                    recovery.startup(root, None)
             self.assertEqual(recovery.journal(root), previous); helper.assert_not_called()
 
     def test_failed_repair_does_not_gain_automatic_release(self):
@@ -91,8 +93,12 @@ class RecoveryTests(unittest.TestCase):
             root = Path(directory)
             with patch.object(recovery, 'helper', return_value={'status': 'corrupt'}), \
                  patch.object(recovery, 'recover_images', side_effect=recovery.RecoveryError('uncertain import')):
-                with self.assertRaises(recovery.RecoveryError): recovery.startup(root, None)
-            self.assertNotIn('automatic_recheck', recovery.journal(root))
+                with self.assertRaisesRegex(recovery.RecoveryError, 'uncertain import'):
+                    recovery.startup(root, None)
+            failed = recovery.journal(root)
+            self.assertEqual(failed['state'], 'operator-required')
+            self.assertEqual(failed['reason'], 'uncertain import')
+            self.assertNotIn('automatic_recheck', failed)
             with patch.object(recovery, 'helper') as helper:
                 self.assertIsNone(recovery.recheck_latched(root, None))
             helper.assert_not_called()
@@ -110,7 +116,8 @@ class RecoveryTests(unittest.TestCase):
             root = Path(directory); self.latch(root)
             with patch.object(recovery, 'assert_idle'), patch.object(recovery, 'helper', return_value=self.healthy_report()), \
                  patch.object(recovery, 'frontend_restartable', side_effect=recovery.RecoveryError('bad frontend')):
-                with self.assertRaises(recovery.RecoveryError): recovery.startup(root, None, revision='accepted')
+                with self.assertRaisesRegex(recovery.RecoveryError, 'bad frontend'):
+                    recovery.startup(root, None, revision='accepted')
             self.assertEqual(recovery.journal(root)['state'], 'operator-required')
             self.assertNotIn('automatic_recheck', recovery.journal(root))
             with patch.object(recovery, 'helper') as helper:
@@ -122,7 +129,9 @@ class RecoveryTests(unittest.TestCase):
             root = Path(directory)
             recovery.save(root, {'state': 'healthy'})
             with patch.object(recovery, 'frontend_restartable', side_effect=recovery.RecoveryError('bad frontend')):
-                with self.assertRaises(recovery.RecoveryError): recovery.startup(root, None, revision='accepted')
+                with self.assertRaisesRegex(recovery.RecoveryError, 'bad frontend'):
+                    recovery.startup(root, None, revision='accepted')
+            self.assertEqual(recovery.journal(root)['state'], 'operator-required')
             self.assertNotIn('automatic_recheck', recovery.journal(root))
 
     def test_recheck_uses_only_existing_retained_supervisor_and_keeps_evidence(self):
@@ -148,7 +157,8 @@ class RecoveryTests(unittest.TestCase):
             def run(args, **kwargs): return subprocess.CompletedProcess(args, 0, '')
             with patch.object(recovery, 'runtime_fault', return_value=True), patch.object(recovery, 'assert_idle'), \
                  patch.object(recovery, 'helper', side_effect=recovery.RecoveryError('read unavailable')):
-                with self.assertRaises(recovery.RecoveryError): recovery.maintenance(root, run, 'retained.service')
+                with self.assertRaisesRegex(recovery.RecoveryError, 'read unavailable'):
+                    recovery.maintenance(root, run, 'retained.service')
             value = recovery.journal(root)
             self.assertEqual(value['state'], 'operator-required')
             self.assertEqual(value['automatic_recheck']['result'], 'eligible')
@@ -461,11 +471,12 @@ print(json.dumps(response))
             self.assertEqual((root/'effects').read_text(), 'check')
 
     def test_corrupt_or_unknown_helper_result_cannot_be_confirmed_healthy(self):
-        for state in ('corrupt', 'unknown'):
+        for state, reason in [('corrupt', 'still detects corruption'),
+                              ('unknown', 'operation outcome unknown')]:
             with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 with patch.object(recovery, 'root_command', side_effect=self.connection(root, [state])), \
-                     self.assertRaises(recovery.RecoveryError):
+                     self.assertRaisesRegex(recovery.VerificationBlocked, reason):
                     recovery.helper('confirm')
                 self.assertEqual((root/'effects').read_text(), 'confirm')
 
@@ -474,17 +485,17 @@ print(json.dumps(response))
         self.assertEqual(recovery.root_command(['/usr/bin/id', '-u'])[1:3], ['-d', expected])
         with tempfile.TemporaryDirectory() as directory:
             policy = Path(directory) / 'policy.json'; policy.write_text('{"distribution":"unadmitted-other-distro"}')
-            with patch.object(recovery, 'POLICY', policy), self.assertRaises(recovery.RecoveryError):
+            with patch.object(recovery, 'POLICY', policy), self.assertRaisesRegex(recovery.RecoveryError, 'distribution differs'):
                 recovery.root_command(['/usr/bin/id', '-u'])
 
     def test_real_owner_lock_excludes_repair_and_new_workers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with recovery.owner_guard(root, exclusive=False):
-                with self.assertRaises(recovery.RecoveryDeferred):
+                with self.assertRaisesRegex(recovery.RecoveryDeferred, 'mutually exclusive'):
                     with recovery.owner_guard(root, exclusive=True): self.fail('must not quiesce busy owner')
             with recovery.owner_guard(root, exclusive=True):
-                with self.assertRaises(recovery.RecoveryDeferred):
+                with self.assertRaisesRegex(recovery.RecoveryDeferred, 'mutually exclusive'):
                     with recovery.owner_guard(root, exclusive=False): self.fail('must not start a new worker during repair')
 
     def test_healthy_tick_does_not_hash_or_restart(self):
@@ -500,11 +511,13 @@ print(json.dumps(response))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             def pending(args, **kwargs): return subprocess.CompletedProcess(args, 0, '[{"status":"pending-rollback"}]')
-            with self.assertRaises(recovery.RecoveryDeferred): recovery.assert_idle(root, pending)
+            with self.assertRaisesRegex(recovery.RecoveryDeferred, 'Helm operation/rollback'):
+                recovery.assert_idle(root, pending)
             (root / 'provider/operations').mkdir(parents=True)
             (root / 'provider/operations/current.json').write_text('{"state":"running"}')
             def idle(args, **kwargs): return subprocess.CompletedProcess(args, 0, '[]')
-            with self.assertRaises(recovery.RecoveryDeferred): recovery.assert_idle(root, idle)
+            with self.assertRaisesRegex(recovery.RecoveryDeferred, 'owner operation is still active'):
+                recovery.assert_idle(root, idle)
 
     def test_foreign_shared_image_user_blocks_before_any_scale(self):
         pod = {'metadata': {'namespace': 'outside-admission', 'name': 'busy'}, 'status': {'containerStatuses': [{'imageID': 'repo@sha256:exact'}]}}
@@ -518,8 +531,9 @@ print(json.dumps(response))
     def test_failed_or_uncertain_recovery_does_not_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); recovery.save(root, {'state': 'repairing'})
-            with patch.object(recovery, 'assert_idle'), patch.object(recovery, 'affected_controllers') as consumers, self.assertRaises(recovery.RecoveryError):
-                recovery.recover_images(root, None, {})
+            with patch.object(recovery, 'assert_idle'), patch.object(recovery, 'affected_controllers') as consumers:
+                with self.assertRaisesRegex(recovery.RecoveryError, 'not replayed'):
+                    recovery.recover_images(root, None, {})
             consumers.assert_not_called()
 
     def test_distinct_image_preserves_original_consumer_and_prior_evidence(self):
@@ -544,8 +558,9 @@ print(json.dumps(response))
             self.assertEqual({item['reference'] for item in value['corrupt']},{old,new})
             self.assertEqual(value['repaired'],[old,new])
             self.assertFalse(any('delete' in call for call in calls))
-            with patch.object(recovery,'assert_idle'),patch.object(recovery,'helper') as helper,self.assertRaises(recovery.RecoveryError):
-                recovery.recover_images(root,run,{'corrupt':[{'reference':new}]})
+            with patch.object(recovery, 'assert_idle'), patch.object(recovery, 'helper') as helper:
+                with self.assertRaisesRegex(recovery.RecoveryError, 'not replayed'):
+                    recovery.recover_images(root, run, {'corrupt': [{'reference': new}]})
             helper.assert_not_called()
 
     def test_interrupted_archive_resume_requires_root_proof_for_same_attempt(self):
@@ -561,7 +576,8 @@ print(json.dumps(response))
                         recovery.recover_images(root,None,report)
                         self.assertEqual(recovery.journal(root)['state'],'restored-awaiting-readiness')
                     else:
-                        with self.assertRaises(recovery.RecoveryError):recovery.recover_images(root,None,report)
+                        with self.assertRaisesRegex(recovery.RecoveryError, 'not replayed'):
+                            recovery.recover_images(root,None,report)
                         helper.assert_not_called()
 
     def test_recovery_requests_retained_supervisor_and_never_launches_owner_helpers(self):
@@ -587,8 +603,16 @@ print(json.dumps(response))
     def test_symlink_journal_denied_and_root_command_is_finite(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); (root / 'artifact-recovery.json').symlink_to(root / 'outside')
-            with self.assertRaises(recovery.RecoveryError): recovery.save(root, {'state': 'healthy'})
-        with self.assertRaises(recovery.RecoveryError): recovery.helper('repair; rm -rf /')
+            with self.assertRaisesRegex(recovery.RecoveryError, 'unsafe recovery journal'):
+                recovery.save(root, {'state': 'healthy'})
+            self.assertTrue((root / 'artifact-recovery.json').is_symlink())
+            self.assertFalse((root / 'outside').exists())
+        # An invalid action must be stopped before any privileged command is built.
+        with patch.object(recovery, 'root_command') as command, patch.object(recovery.subprocess, 'run') as run:
+            with self.assertRaisesRegex(recovery.RecoveryError, 'unsupported integrity helper action'):
+                recovery.helper('repair; rm -rf /')
+            command.assert_not_called()
+            run.assert_not_called()
 
 
 if __name__ == '__main__':

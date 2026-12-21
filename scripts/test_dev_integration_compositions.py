@@ -172,14 +172,15 @@ class RuntimeCompositionTests(unittest.TestCase):
             meta["uid"] = "replaced"
             self.assertNotEqual(proof, read())
             resource["spec"]["replicas"] = 0
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "rollout incomplete"):
                 read()
             resource["spec"]["replicas"] = 1
             resource["status"]["readyReplicas"] = 0
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "rollout incomplete"):
                 read()
+            resource["status"]["readyReplicas"] = 1
             release["info"]["status"] = "failed"
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "release mismatch"):
                 read()
 
 

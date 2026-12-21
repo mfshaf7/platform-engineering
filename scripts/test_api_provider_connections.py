@@ -95,23 +95,27 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(len(snapshot["presets"]), 3)
         self.assertTrue(all(x["experimental"] for x in snapshot["connections"] + snapshot["presets"]))
         self.assertTrue(all(x["qualification"] == "real-account-verification-pending" for x in snapshot["connections"]))
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             self.command("connection.create", {"provider": "http://caller.example", "name": "Forbidden"})
-        with self.assertRaises(ConfigurationError):
+        self.assertEqual(rejected.exception.code, "invalid-connection")
+        with self.assertRaises(ConfigurationError) as rejected:
             self.command("connection.create", {"provider": "claude-api", "name": "Changed"}, command_id="create:1", revision=0)
-        with self.assertRaises(ConfigurationError):
+        self.assertEqual(rejected.exception.code, "command-conflict")
+        with self.assertRaises(ConfigurationError) as rejected:
             self.connections.operation("create:1", actor="operator:someone-else")
-        with self.assertRaises(ConfigurationError):
+        self.assertEqual(rejected.exception.code, "operation-not-found")
+        with self.assertRaises(ConfigurationError) as rejected:
             self.command("connection.create", {"provider": "glm-api", "name": "Stale"}, revision=0)
+        self.assertEqual(rejected.exception.code, "revision-conflict")
 
     def test_secret_write_reconciliation_after_restart_and_no_local_secret(self):
         connection_id = self.create()
         self.vault.fail_after_write = True
         revision = self.connections.snapshot()["revision"]
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "Controlled lost response after durable write"):
             self.credentials(connection_id)
         restarted = ProviderConnections(self.root, vault=self.vault, configuration=self.configuration, allowed_tasks={"test/task"})
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "needs credentials"):
             with restarted.credential(connection_id):
                 self.fail("Pending credentials must not be consumed")
         result = restarted.operation("key:1", actor=self.actor, reconcile=True)
@@ -120,9 +124,10 @@ class ConnectionTests(unittest.TestCase):
         replay = restarted.credentials(command_id="key:1", expected_revision=revision, connection_id=connection_id,
             api_key="controlled-secret-key", actor=self.actor)
         self.assertEqual(replay, result["receipt"])
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             restarted.credentials(command_id="key:1", expected_revision=revision, connection_id=connection_id,
                 api_key="different-secret-key", actor=self.actor)
+        self.assertEqual(rejected.exception.code, "command-conflict")
         with restarted.credential(connection_id) as (key, generation):
             self.assertEqual(key, "controlled-secret-key")
             self.assertTrue(generation.startswith("sha256:"))
@@ -133,15 +138,15 @@ class ConnectionTests(unittest.TestCase):
     def test_explicit_disconnect_fences_uncertain_write_and_cannot_be_undone_by_history(self):
         connection_id = self.create()
         self.vault.fail_before_write = True
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "Controlled failure before write"):
             self.credentials(connection_id)
         self.vault.fail_before_write = False
         self.command("connection.disconnect", {"connection_id": connection_id})
         self.assertEqual(self.connections.operation("key:1", actor=self.actor, reconcile=True)["state"], "cancelled")
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "Controlled CAS rejection"):
             self.vault.write(connection_id, previous_version=0, data={"api_key": "late-secret"})
         self.command("connection.reconnect", {"connection_id": connection_id})
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "needs credentials"):
             with self.connections.credential(connection_id):
                 self.fail("Reconnect must not restore a revoked key")
         self.credentials(connection_id, "key:2")
@@ -240,9 +245,11 @@ class ConnectionTests(unittest.TestCase):
         vault.write(connection_id, previous_version=2, data={"operation_id": "key:test", "api_key": "controlled-native-key"})
         self.assertEqual(json.loads(calls[-1].data)["options"], {"cas": 2})
         self.assertNotIn("controlled-native-key", calls[-1].full_url)
+        before = len(calls)
         token.chmod(0o644)
-        with self.assertRaises(ProviderUnavailable):
+        with self.assertRaisesRegex(ProviderUnavailable, "credential custody is unavailable"):
             vault.read(connection_id)
+        self.assertEqual(len(calls), before)
         token.chmod(0o600)
         def denied(request, timeout):
             raise urllib.error.HTTPError(request.full_url, 307, "private error body", {}, io.BytesIO(b'controlled-native-key'))
@@ -271,11 +278,12 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(manager.refresh_health()["models"][0]["code"], "recent-model-success")
         self.credentials(connection_id, "key:2", "replacement-secret-key")
         self.assertIsNone(manager.health(self.configuration.snapshot()))
-        with self.assertRaises(ProviderIntegrityError):
+        with self.assertRaisesRegex(ProviderIntegrityError, "credential generation changed"):
             invoke()
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             manager.connection_command({"command_id": "remove-in-use", "expected_revision": self.connections.snapshot()["revision"],
                 "action": "connection.remove", "input": {"connection_id": connection_id}}, actor=self.actor)
+        self.assertEqual(rejected.exception.code, "connection-in-use")
         model_command("model.register", {"backend_id": connection_id, "model": "glm-5.3"})
         model = next(iter(self.configuration.snapshot()["configuration"]["models"].values()))
         invoke()
@@ -408,8 +416,9 @@ class NativeProtocolTests(unittest.TestCase):
             self.assertEqual(models[0]["model"], "native-test")
             self.assertIn("high", models[0]["supported_efforts"])
         backend = ApiBackend("glm-api", self.credential, opener=lambda *a, **k: self.fail("GLM has no admitted catalogue API"))
-        with self.assertRaises(ConfigurationError):
+        with self.assertRaises(ConfigurationError) as rejected:
             backend.discover()
+        self.assertEqual(rejected.exception.code, "manual-model-required")
         self.assertEqual(backend.metadata("unknown-model")["supported_efforts"], [None])
         self.assertEqual(glm_efforts("glm-5.3"), ["low", "high", "max"])
         self.assertEqual(glm_efforts("glm-5.2"), ["none", "high", "max"])
@@ -417,22 +426,33 @@ class NativeProtocolTests(unittest.TestCase):
         self.assertEqual(self.requests[-1][2]["thinking"], {"type": "disabled"})
 
     def test_errors_truncation_schema_and_uncertain_submission_do_not_retry(self):
+        responses = [
+            (401, ApiAccessDenied, "denied API access"),
+            (403, ApiAccessDenied, "denied API access"),
+            (429, ProviderBusy, "capacity boundary"),
+            (400, ApiRejected, "rejected this model or its native settings"),
+            (302, ApiRejected, "rejected this model or its native settings"),
+            (500, ProviderCompletionUnknown, "did not confirm"),
+        ]
         for provider in PRESETS:
-            for status, expected in ((401, ApiAccessDenied), (403, ApiAccessDenied), (429, ProviderBusy),
-                                     (400, ApiRejected), (302, ApiRejected), (500, ProviderCompletionUnknown)):
+            for status, expected, reason in responses:
                 with self.subTest(provider=provider, status=status):
                     self.status = status
                     before = len(self.requests)
-                    with self.assertRaises(expected):
+                    with self.assertRaisesRegex(expected, reason) as rejected:
                         self.invoke(provider)
+                    self.assertNotIn("controlled-test-key", str(rejected.exception))
+                    self.assertNotIn("private-reasoning", str(rejected.exception))
                     self.assertEqual(len(self.requests), before + 1)
             self.status = 200
             self.finish = "max_tokens" if provider == "claude-api" else "length"
-            with self.assertRaises(ApiOutputInvalid):
+            incomplete = ("not a complete final turn" if provider == "claude-api"
+                          else "did not complete a final assistant response")
+            with self.assertRaisesRegex(ApiOutputInvalid, incomplete):
                 self.invoke(provider)
             self.finish = "stop"
             self.output = {"ok": False}
-            with self.assertRaises(ApiOutputInvalid):
+            with self.assertRaisesRegex(ApiOutputInvalid, "matching the task contract"):
                 self.invoke(provider)
             self.output = {"ok": True}
             calls = []
@@ -448,8 +468,10 @@ class NativeProtocolTests(unittest.TestCase):
         schema = {"type": "object", "properties": {"text": {"type": "string", "maxLength": 3}},
             "required": ["text"], "additionalProperties": False}
         self.assertNotIn("maxLength", claude_grammar(schema)["properties"]["text"])
+        self.output = {"text": "yes"}
+        self.invoke("claude-api", schema)
         self.output = {"text": "too long"}
-        with self.assertRaises(ApiOutputInvalid):
+        with self.assertRaisesRegex(ApiOutputInvalid, "matching the task contract"):
             self.invoke("claude-api", schema)
 
 

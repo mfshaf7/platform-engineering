@@ -249,7 +249,10 @@ class IntegrityTests(unittest.TestCase):
         with patch.object(integrity, 'command', return_value=rows) as command:
             integrity.restore_aliases(reference, ['repo:tag', 'sha256:config'])
             self.assertEqual(command.call_count, 1)
-        with patch.object(integrity, 'command', return_value=rows.replace(b'a'*64, b'b'*64)) as command, self.assertRaises(integrity.IntegrityError):
+        with (
+            patch.object(integrity, 'command', return_value=rows.replace(b'a'*64, b'b'*64)) as command,
+            self.assertRaisesRegex(integrity.IntegrityError, "image alias changed"),
+        ):
             integrity.restore_aliases(reference, ['repo:tag'])
         self.assertEqual(command.call_count, 1)
 
@@ -262,7 +265,8 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(integrity.declared_references(policy, [job], [cached]), {reference})
         self.assertEqual(integrity.declared_references(policy, [job], []), set())
         cached['repoDigests'].append('docker.io/minio/mc@sha256:' + 'c'*64)
-        with self.assertRaises(integrity.IntegrityError): integrity.declared_references(policy, [job], [cached])
+        with self.assertRaisesRegex(integrity.IntegrityError, "image identity is ambiguous"):
+            integrity.declared_references(policy, [job], [cached])
         job['spec']['template']['spec']['containers'][0]['image'] = 'minio/mc:release@sha256:' + 'a'*64
         self.assertEqual(integrity.declared_references(policy, [job], [cached]), {reference})
         job['spec']['template']['spec']['containers'][0]['image'] = 'ghcr.io/unadmitted/dormant:old'
@@ -270,7 +274,7 @@ class IntegrityTests(unittest.TestCase):
 
     def test_read_only_view_is_removed_even_when_verification_fails(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(integrity, 'STATE', Path(directory)), patch.object(integrity, 'command') as command:
-            with self.assertRaises(integrity.IntegrityError):
+            with self.assertRaisesRegex(integrity.IntegrityError, "synthetic verification failure"):
                 with integrity.mounted('repo@sha256:' + 'a'*64):
                     raise integrity.IntegrityError('synthetic verification failure')
             self.assertIn('--rm', command.call_args.args[0])
@@ -280,9 +284,14 @@ class IntegrityTests(unittest.TestCase):
         policy = {'schema_version': 1, 'lane': 'dev-integration', 'automatic_repair': True,
                   'namespaces': ['devint-proof'], 'repositories': ['docker.io/library/postgres']}
         self.assertEqual(integrity.validate_admission(policy), policy)
-        for delta in ({'namespaces': ['prod']}, {'namespaces': ['*']}, {'lane': 'stage'},
-                      {'repositories': ['https://evil.invalid/repo']}, {'repositories': []}):
-            with self.subTest(delta=delta), self.assertRaises(integrity.IntegrityError):
+        for delta, reason in [
+            ({"namespaces": ["prod"]}, "only explicit dev-integration namespaces"),
+            ({"namespaces": ["*"]}, "only explicit dev-integration namespaces"),
+            ({"lane": "stage"}, "invalid local image recovery admission"),
+            ({"repositories": ["https://evil.invalid/repo"]}, "only explicit public image repositories"),
+            ({"repositories": []}, "invalid admitted image recovery scope"),
+        ]:
+            with self.subTest(delta=delta), self.assertRaisesRegex(integrity.IntegrityError, reason):
                 integrity.validate_admission({**policy, **delta})
 
     def test_layer_whiteouts_links_and_one_bit_corruption(self):
@@ -313,9 +322,12 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(set(entries), {'a/new'})
 
     def test_archive_escape_is_rejected_without_filesystem_effects(self):
+        original = {"safe": {"kind": "file"}}
+        entries = dict(original)
         for name in ('../escape', '/etc/passwd', 'x/../../escape'):
-            with self.subTest(name=name), self.assertRaises(integrity.IntegrityError):
-                integrity.layer_inventory(archive([(name, 'bad', 'file')]), {})
+            with self.subTest(name=name), self.assertRaisesRegex(integrity.IntegrityError, "unsafe image archive path"):
+                integrity.layer_inventory(archive([(name, 'bad', 'file')]), entries)
+            self.assertEqual(entries, original)
 
     def test_content_digest_checked_independently(self):
         class Process:
@@ -324,22 +336,37 @@ class IntegrityTests(unittest.TestCase):
             root = Path(directory)
             def copy(args, stdout, **kwargs):
                 stdout.write(b'changed compressed bytes'); stdout.flush(); return Process()
-            with patch.object(integrity.subprocess, 'Popen', side_effect=copy), self.assertRaises(integrity.IntegrityError):
+            with patch.object(integrity.subprocess, 'Popen', side_effect=copy):
+                digest = "sha256:" + hashlib.sha256(b"changed compressed bytes").hexdigest()
+                self.assertEqual(integrity.verified_blob(digest, root).read_bytes(), b"changed compressed bytes")
+            with (
+                patch.object(integrity.subprocess, 'Popen', side_effect=copy),
+                self.assertRaisesRegex(integrity.IntegrityError, "trusted image content is unavailable or corrupt"),
+            ):
                 integrity.verified_blob('sha256:' + 'a'*64, root)
 
     def test_shared_users_refuse_before_cache_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(integrity, 'image_users', return_value=[{'id': 'shared'}]), patch.object(integrity, 'command') as command, self.assertRaises(integrity.IntegrityError):
+            with (
+                patch.object(integrity, 'image_users', return_value=[{'id': 'shared'}]),
+                patch.object(integrity, 'command') as command,
+                self.assertRaisesRegex(integrity.IntegrityError, "image still has consumers"),
+            ):
                 integrity.repair('image@digest', ['alias'], {'config': 'config'}, Path(directory) / 'incident.json')
             command.assert_not_called()
+            self.assertFalse((Path(directory) / "incident.json").exists())
 
     def test_interrupted_or_failed_attempt_is_not_replayed(self):
         for phase in ('attempted', 'restored-awaiting-readiness'):
             with tempfile.TemporaryDirectory() as directory:
                 incident = Path(directory) / 'incident.json'; integrity.write(incident, {'phase': phase})
-                with patch.object(integrity, 'command') as command, self.assertRaises(integrity.IntegrityError):
+                with (
+                    patch.object(integrity, 'command') as command,
+                    self.assertRaisesRegex(integrity.IntegrityError, "already consumed its repair attempt"),
+                ):
                     integrity.repair('image@digest', ['alias'], {'config': 'config'}, incident)
                 command.assert_not_called()
+                self.assertEqual(json.loads(incident.read_text()), {"phase": phase})
 
     def test_same_exact_image_restore_and_failed_reverification_latches(self):
         for differences in ([], ['bin/check']):
@@ -348,12 +375,14 @@ class IntegrityTests(unittest.TestCase):
                 with patch.object(integrity, 'STATE', Path(directory)), patch.object(integrity, 'retain_archive'), patch.object(integrity, 'verify_archive'), patch.object(integrity, 'image_users', return_value=[]), patch.object(integrity, 'baseline'), patch.object(integrity, 'command') as command, patch.object(integrity.subprocess, 'run') as run, patch.object(integrity, 'compare', return_value=({}, differences)):
                     run.return_value.returncode = 1
                     if differences:
-                        with self.assertRaises(integrity.IntegrityError): integrity.repair('repo@sha256:' + 'a'*64, ['repo:tag'], {'config': 'id', 'chain': 'chain'}, incident)
+                        with self.assertRaisesRegex(integrity.IntegrityError, "replacement failed trusted byte verification"):
+                            integrity.repair('repo@sha256:' + 'a'*64, ['repo:tag'], {'config': 'id', 'chain': 'chain'}, incident)
                     else:
                         integrity.repair('repo@sha256:' + 'a'*64, ['repo:tag'], {'config': 'id', 'chain': 'chain'}, incident)
                     self.assertTrue(any(call.args[0][3:5] == ['images', 'import'] for call in command.call_args_list))
                     self.assertFalse(any(call.args[0][0] == 'crictl' for call in command.call_args_list))
-                    self.assertNotEqual(json.loads(incident.read_text())['phase'], 'closed')
+                    expected_phase = "importing-archive" if differences else "restored-awaiting-readiness"
+                    self.assertEqual(json.loads(incident.read_text())["phase"], expected_phase)
 
 
 if __name__ == '__main__':

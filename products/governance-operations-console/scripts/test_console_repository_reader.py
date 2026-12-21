@@ -83,7 +83,8 @@ class ReaderMaintenanceTests(unittest.TestCase):
         self.consumed = False
         provider = Mock()
         with patch.object(runtime.identity, "ProviderClient", return_value=provider):
-            with self.assertRaises(identity.IdentityError): self.reader.probe()
+            with self.assertRaisesRegex(identity.IdentityError, "delivery has not been consumed"):
+                self.reader.probe()
             provider.revoke_token.assert_not_called()
             self.consumed = True; self.reader.probe()
             provider.revoke_token.assert_called_once_with(old.token)
@@ -96,11 +97,16 @@ class ReaderMaintenanceTests(unittest.TestCase):
         self.assertEqual(self.renewals, 0)
 
     def test_mismatch_or_unsafe_selection_never_renews_or_reports_consumed(self):
+        original_account = self.secret["data"][runtime.ACCOUNT_ENV]
         self.secret["data"][runtime.ACCOUNT_ENV] = base64.b64encode(b"foreign-owner").decode()
-        with self.assertRaises(identity.IdentityError): self.reader.maintain()
+        with self.assertRaisesRegex(identity.IdentityError, "does not match its protected selection"):
+            self.reader.maintain()
         self.assertEqual(self.renewals, 0)
+        self.secret["data"][runtime.ACCOUNT_ENV] = original_account
         self.reader.path.chmod(0o644)
-        with self.assertRaises(identity.IdentityError): self.reader.maintain()
+        with self.assertRaisesRegex(identity.IdentityError, "selection permissions or size"):
+            self.reader.maintain()
+        self.assertEqual(self.renewals, 0)
 
     def test_missing_selection_does_not_enable_anything(self):
         self.reader.path.unlink()
@@ -149,7 +155,8 @@ class ReaderMaintenanceTests(unittest.TestCase):
 
     def test_malformed_json_value_withholds_only_the_reader(self):
         identity.write_receipt(self.reader.path, [])
-        with self.assertRaises(identity.IdentityError): self.reader.maintain()
+        with self.assertRaisesRegex(identity.IdentityError, "selection must be a JSON object"):
+            self.reader.maintain()
         self.assertEqual(self.renewals, 0)
 
 

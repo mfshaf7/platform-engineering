@@ -31,7 +31,7 @@ class OpenProjectPlatformAdminAdapterTest(unittest.TestCase):
                 self.assertNotEqual(original, MODULE.view_fingerprint())
             for status, value in [(0, "truncated"), (1, "a"*64)]:
                 runner.return_value = SimpleNamespace(returncode=status, stdout=value)
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "Delivery view snapshot unavailable"):
                     MODULE.view_fingerprint()
 
     def test_unknown_operation_raises(self) -> None:

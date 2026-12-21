@@ -11,7 +11,7 @@ from unittest.mock import patch
 import console_observation_refresh as refresh
 
 
-class ObservationRefreshTests(unittest.TestCase):
+class ObservationRefreshFixture:
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="observation-refresh-test-")
         self.addCleanup(self.temporary.cleanup)
@@ -32,6 +32,8 @@ class ObservationRefreshTests(unittest.TestCase):
     def publish(self, runner=None):
         return refresh.refresh(self.root, operator="mfshaf7", now=self.now, runner=runner or self.runner)
 
+
+class ObservationRefreshTests(ObservationRefreshFixture, unittest.TestCase):
     def test_existing_admitted_set_publishes_both_consumers_and_expires_without_retimestamping(self):
         self.publish()
         root, runtime_path, health_path, receipt_path = refresh.paths(self.root)
@@ -102,7 +104,7 @@ class ObservationRefreshTests(unittest.TestCase):
         before = runtime_path.read_bytes()
         self.now += timedelta(seconds=30)
         with patch.object(refresh.observations.json, "dump", side_effect=OSError("synthetic disk failure")):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "synthetic disk failure"):
                 self.publish()
         self.assertEqual(before, runtime_path.read_bytes())
         self.assertEqual([], list(runtime_path.parent.glob(".runtime.json.*")))

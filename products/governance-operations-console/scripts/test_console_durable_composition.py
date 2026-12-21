@@ -120,6 +120,8 @@ class DurableCompositionTests(unittest.TestCase):
         composition = {"dependencies": [{"consumer_profile_id": "accepted-idea-delivery", "provider_profile_id": "temporal",
                         "endpoint_projections": [projection]}]}
         address = durable._render_service_projection(projection, namespace="devint-temporal-mfshaf7")
+        self.calls.clear()
+
         def composed(command, **kwargs):
             if command[0] != "env":
                 return self.owner_run(command, **kwargs)
@@ -130,6 +132,9 @@ class DurableCompositionTests(unittest.TestCase):
             return self.owner_run(["env", *(f"{key}={value}" for key, value in effective.items()), *command[node:]], **kwargs)
         durable.validate_owner_bundle(self.policy, durable.bundle_root(self.root, "mfshaf7"),
             operator="mfshaf7", oos_repo=self.oos, run=composed)
+        checks = [command for command in self.calls if command[0] == "env" and "node" in command]
+        self.assertEqual(len(checks), 1)
+        self.assertIn(f"OOS_TEMPORAL_ADDRESS={address}", checks[0])
 
     def test_tag_only_or_wrong_live_worker_image_cannot_satisfy_exact_worker_bytes(self):
         binding = self.policy["durable_orchestration"]["activation_evidence"]

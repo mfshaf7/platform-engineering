@@ -394,12 +394,13 @@ class CompleteRuntimeTests(unittest.TestCase):
         current = runtime.provider.capability_catalog(policy, policy["security"]["platform_revision"], activated=True)
         stale = runtime.provider.capability_catalog(policy, "9" * 40, activated=True)
         with (patch.object(runtime, "credential", return_value="synthetic-secret"),
-              patch.object(runtime, "provider_catalog", side_effect=[stale, runtime.RuntimeError("starting"), current]),
+              patch.object(runtime, "provider_catalog", side_effect=[stale, runtime.RuntimeError("starting"), current]) as read_catalog,
               patch.object(runtime, "run") as commands,
               patch.object(runtime.time, "monotonic", side_effect=[0, 1, 2]),
               patch.object(runtime.time, "sleep")):
             runtime.refresh_stale_provider(policy)
             commands.assert_called_once_with(["systemctl", "--user", "restart", runtime.UNIT_NAME])
+            self.assertEqual(read_catalog.call_count, 3)
 
     def test_persistent_stale_provider_is_bounded_failure_not_an_endless_restart_loop(self):
         policy = self.accepted_policy()
@@ -2443,7 +2444,7 @@ class NativeWorkflowCredentialOwnershipTests(unittest.TestCase):
                                  for key, value in original["stringData"].items()})
 
 
-class LifecycleObservationLockTests(observation_tests.ObservationRefreshTests):
+class LifecycleObservationLockTests(observation_tests.ObservationRefreshFixture, unittest.TestCase):
     def assert_lifecycle_waits_for_collector(self, *, collection_fails):
         self.publish()
         files = runtime.observation_refresh.paths(self.root)[1:]

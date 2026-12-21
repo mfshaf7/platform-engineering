@@ -141,6 +141,16 @@ class ProfileConsoleTests(unittest.TestCase):
         self.owner=RequestOwner(projection,{'candidate':prepared['candidate'],'candidate_digest':prepared['candidate']['candidate_digest']})
         return profiles.ProfileOperations(self.policy,self.store,owner=self.owner,run=self.run_owner)
 
+    def test_common_task_output_is_derived_without_granting_a_default(self):
+        schema = {"repo": "platform-engineering", "path": "security/shared.json"}
+        tasks = {k: {"provider_output_schema_ref": dict(schema)} for k in ("context", "tree")}
+        profile = {"task_contracts": {"allowed": tasks}}
+        self.assertEqual(profiles.native.policy_output_reference(profile), schema)
+        self.assertNotIn("provider_output_schema_ref", profile)
+        tasks["tree"]["provider_output_schema_ref"]["path"] = "security/other.json"
+        with self.assertRaisesRegex(profiles.native.LifecycleError, "one reviewed output"):
+            profiles.native.policy_output_reference(profile)
+
     def test_six_actions_derive_exact_source_and_policy_without_model_access(self):
         for intent in ('create','amend','suspend','retire','exception'):
             value=profiles.prepare(self.root,{**self.input,'intent':intent,'changes':self.input['changes'] if intent=='amend' else {}},workspace=self.workspace)

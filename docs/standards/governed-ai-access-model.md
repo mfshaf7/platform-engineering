@@ -214,3 +214,19 @@ profile or record itself as a governed runtime assist.
 - letting the model mutate active repo, product, or component contracts directly
 - silently routing new AI usage through an operator exception path and calling it
   governed later
+
+### Reading provider connections and preparing permissions
+
+The connection inventory uses a shared, nonblocking read lock. Configuration
+and inventory readers can run together. Changes to connections still require
+exclusive access. A busy writer can return an unavailable read, which the
+Console can retry without reissuing a command.
+
+A capability with several tasks and no default can be listed once in profile
+request setup when all of its tasks are admitted and agree on the responsible
+repository, output schema reference and digest. An incompatible set cannot
+supply a single template. Preparing and validating a policy use the reviewed
+common task reference when the profile has no top-level reference. Keep task
+contracts separate and show affected task identifiers. Never infer a default
+invocation, activation or selection from an available template. Existing
+timeouts are retained unless the operator changes the corresponding field.

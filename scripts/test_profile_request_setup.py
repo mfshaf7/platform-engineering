@@ -19,6 +19,21 @@ class ProfileRequestSetupTests(unittest.TestCase):
                 'provider':'private-provider-must-not-leak','task_contracts':{'planning':{
                 'instruction_owner_repo':'service','provider_output_schema':{'repo':'platform-engineering','path':'security/schemas/planning.json'},
                 'provider_output_schema_digest':'sha256:'+'a'*64,'provider_output_schema_document':{'private':'not projected'}}}}
+    def test_shared_format_without_an_invocation_default(self):
+        profile = self.profile()
+        profile["default_task_kind"] = None
+        tasks = profile["task_contracts"]
+        tasks["review"] = copy.deepcopy(tasks["planning"])
+        allowed = {"planning-v1/planning", "planning-v1/review"}
+        def choices(permissions):
+            return profile_request_options({"planning-v1": profile}, permissions)["workflows"]
+        self.assertEqual(choices({"planning-v1/review"}), [])
+        option, = choices(allowed)
+        self.assertEqual(option["workflow_id"], "planning-v1")
+        self.assertIsNone(profile["default_task_kind"])
+        tasks["review"]["provider_output_schema_digest"] = "sha256:" + "c" * 64
+        self.assertEqual(choices(allowed), [])
+
     def test_uses_owner_contracts_and_only_admitted_tasks(self):
         profiles={'planning-v1':self.profile()}
         self.assertEqual(profile_request_options(profiles,set())['workflows'],[])

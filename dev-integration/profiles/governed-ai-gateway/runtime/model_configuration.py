@@ -51,11 +51,12 @@ def atomic_json(path: Path, value: Any) -> None:
 
 
 @contextmanager
-def locked(path: Path, *, blocking: bool = True):
+def locked(path: Path, *, blocking: bool = True, shared: bool = False):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(fd, mode | (0 if blocking else fcntl.LOCK_NB))
         yield
     finally:
         os.close(fd)

@@ -225,6 +225,18 @@ def recursive_secret_keys(value: Any, path: str = "") -> list[str]:
     return found
 
 
+def policy_output_reference(profile: dict[str, Any]) -> dict[str, str]:
+    """Return the reviewed common output for a single-reference handoff."""
+    declared = profile.get("provider_output_schema_ref")
+    if declared:
+        return declared
+    tasks = (profile.get("task_contracts") or {}).get("allowed") or {}
+    refs = [task.get("provider_output_schema_ref") for task in tasks.values()]
+    if not refs or not refs[0] or any(ref != refs[0] for ref in refs):
+        raise LifecycleError("The policy requires one reviewed output format across its tasks.")
+    return refs[0]
+
+
 def validate_handoff(
     projection: dict[str, Any], decision: dict[str, Any], current_source: dict[str, str]
 ) -> tuple[str, dict[str, Any]]:
@@ -293,7 +305,7 @@ def validate_handoff(
         if not requested_environments.issubset(selected):
             raise LifecycleError("target_profile does not cover every approved requested environment")
         output_ref = request["profile_intent"]["required_output_schema_ref"]
-        profile_output = target.get("provider_output_schema_ref") or {}
+        profile_output = policy_output_reference(target)
         if (profile_output.get("repo"), profile_output.get("path")) != (
             output_ref["repo"], output_ref["path"]
         ):
@@ -365,7 +377,10 @@ def mutate_sources(
             for field in ("purpose", "allowed_callers", "task_contracts", "bindings", "selected_binding_by_environment",
                           "provider_output_schema_ref", "accepted_record_schema_ref", "invocation_path",
                           "human_approval_required", "direct_provider_access_allowed"):
-                variant[field] = copy.deepcopy(base[field])
+                if field in {"provider_output_schema_ref", "accepted_record_schema_ref"} and field not in base:
+                    variant.pop(field, None)
+                else:
+                    variant[field] = copy.deepcopy(base[field])
             for binding in variant["bindings"].values():
                 binding["status"] = "retired" if variant["status"] == "retired" else "active" if variant["status"] == "active" else "selected-not-active"
             affected.append(variant_id)

@@ -74,6 +74,20 @@ class ConnectionTests(unittest.TestCase):
         self.counter = itertools.count()
         self.actor = "operator:test"
 
+    def test_concurrent_snapshots_allow_only_readers(self):
+        store = self.connections
+        current = store.snapshot()
+        with locked(store.lock, shared=True):
+            self.assertEqual(store.snapshot(), current)
+            self.assertEqual(store.policies(), {})
+            with self.assertRaises(BlockingIOError):
+                with locked(store.lock, blocking=False):
+                    self.fail("writer crossed an active snapshot")
+        with locked(store.lock):
+            with self.assertRaises(BlockingIOError):
+                store.snapshot()
+        self.assertEqual(store.snapshot(), current)
+
     def command(self, action, payload, *, command_id=None, revision=None):
         return self.connections.command({"command_id": command_id or "command:" + str(next(self.counter)),
             "expected_revision": self.connections.snapshot()["revision"] if revision is None else revision,

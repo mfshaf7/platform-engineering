@@ -468,6 +468,8 @@ validate:
 	python3 products/governance-operations-console/scripts/test_console_frontend_artifact.py
 	python3 scripts/test_wsl_memory.py
 	python3 scripts/test_dev_storage.py
+	python3 scripts/test_local_recovery.py
+	python3 scripts/test_platform_checkpoint.py
 	python3 products/governance-operations-console/scripts/test_console_artifact_recovery.py
 	python3 scripts/test_runtime_artifact_integrity.py
 	python3 scripts/test_runtime_image_archives.py

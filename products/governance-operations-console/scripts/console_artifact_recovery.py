@@ -15,6 +15,7 @@ import yaml
 
 PRODUCT = Path(__file__).resolve().parents[1]
 SOURCE = PRODUCT.parents[1] / 'scripts/runtime_artifact_integrity.py'
+TRANSPORT = SOURCE.with_name('local_recovery.py')
 POLICY = PRODUCT / 'runtime-integrity-policy.json'
 INSTALL = '/usr/local/lib/platform-engineering/runtime-integrity'
 WSL = '/mnt/c/Windows/System32/wsl.exe'
@@ -32,7 +33,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def root_command(arguments):
+def installation_command(arguments):
     policy = json.loads(POLICY.read_text())
     host = yaml.safe_load((PRODUCT.parents[1] / 'ansible/group_vars/all/main.yml').read_text())
     if not isinstance(policy.get('distribution'), str) or policy['distribution'] != host.get('platform_windows_wsl_distro'):
@@ -44,9 +45,7 @@ def root_command(arguments):
 CONNECT_SECONDS = 40
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 UID_MAP = Path('/proc/self/uid_map')
-BUDDY = Path('/proc/buddyinfo')
-CGROUPS = Path('/sys/fs/cgroup')
-GROUP = Path('/proc/self/cgroup')
+RECONNECT_DELAYS = (2, 10, 30, 60)
 
 
 class VerificationBlocked(RecoveryError):
@@ -57,38 +56,8 @@ class NoConnection(Exception):
     """The helper did not receive permission to begin."""
 
 
-def fragmented():
-    """Advisory only. A snapshot of free blocks cannot establish connectivity."""
-    try:
-        rows = BUDDY.read_text().splitlines()
-        return bool(rows) and all(len(row.split()) >= 12 and not any(
-            int(n) for n in row.split()[11:]) for row in rows)
-    except (OSError, ValueError):
-        return False
-
-
-def wait_for_bridge():
-    # Only the current login supervisor's own cache. Never traverse to a
-    # parent, the desktop, the build group, or the system memory controls.
-    if fragmented():
-        try:
-            line = GROUP.read_text().strip()
-            group = line.removeprefix('0::/')
-            directory = CGROUPS / group
-            if (line.startswith('0::/') and not Path(group).is_absolute() and '..' not in Path(group).parts
-                    and directory.name.startswith('workspace-devint-')
-                    and directory.name.endswith('.service') and directory.resolve() == directory):
-                stats = dict(line.split() for line in (directory / 'memory.stat').read_text().splitlines())
-                clean = int(stats['file']) - sum(int(stats[k]) for k in ('shmem', 'file_dirty', 'file_writeback'))
-                amount = min(128 << 20, clean // 2)
-                if amount >= 1 << 20:
-                    (directory / 'memory.reclaim').write_text(f'{amount} swappiness=0')
-        except (OSError, ValueError, KeyError):
-            pass  # unsupported kernel, partial reclaim or no delegation
-    for _ in range(15):
-        time.sleep(2)
-        if not fragmented():
-            break
+def local_command(action):
+    return ['/usr/bin/python3', '-IB', str(Path(INSTALL) / TRANSPORT.name), '--await-start', action]
 
 
 def identity():
@@ -101,7 +70,7 @@ def identity():
 def verify_hidden_owners(entries):
     # On systemd user units PrivateTmp can imply a single-user namespace.
     # Unmapped IDs cannot identify root. Ask the existing user manager for
-    # the host view of exactly these three objects, before invoking WSL.
+    # the host view of exactly these fixed objects before connecting.
     uid = os.geteuid()
     owners = {info.st_uid for info in entries.values()}
     if (uid == 0 or len(owners) != 1 or uid in owners
@@ -125,7 +94,7 @@ def check_installation(expected):
     directory = Path(INSTALL)
     try:
         entries = {}
-        for path in (directory, directory / SOURCE.name, directory / 'policy.json'):
+        for path in (directory, directory / SOURCE.name, directory / 'policy.json', directory / TRANSPORT.name):
             info = path.lstat()
             kind = stat.S_ISDIR if path == directory else stat.S_ISREG
             if info.st_mode & 0o022 or not kind(info.st_mode):
@@ -134,7 +103,8 @@ def check_installation(expected):
         if any(info.st_uid != 0 for info in entries.values()):
             verify_hidden_owners(entries)
         if (digest(directory / SOURCE.name) == expected['helper_sha256']
-                and digest(directory / 'policy.json') == expected['policy_sha256']):
+                and digest(directory / 'policy.json') == expected['policy_sha256']
+                and digest(directory / TRANSPORT.name) == digest(TRANSPORT)):
             return
     except FileNotFoundError:
         pass
@@ -153,19 +123,21 @@ def receive_ready(child):
         while b'\n' not in data and len(data) < 1024:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
+                if data:
+                    raise VerificationBlocked('incomplete integrity handshake')
                 raise NoConnection()
             chunk = os.read(child.stdout.fileno(), 1024 - len(data))
             if not chunk:
                 break
             data += chunk
-    # Windows diagnostics may be localized UTF-16. Only an empty channel or
-    # a native WSL failure before permission is eligible for reconnection.
-    if not data or (not data.startswith(b'{') and 'Wsl/'.encode('utf-16-le') in data):
+    if not data and child.wait(timeout=2) == 75:
         raise NoConnection()
+    if not data.endswith(b'\n'):
+        raise VerificationBlocked('incomplete integrity handshake')
     try:
         result = json.loads(data)
     except (ValueError, UnicodeError):
-        raise VerificationBlocked('invalid integrity handshake; inspect the installed helper and WSL connection') from None
+        raise VerificationBlocked('invalid integrity handshake; inspect the installed recovery service') from None
     if not isinstance(result, dict) or result.get('status') != 'ready':
         raise VerificationBlocked('integrity helper rejected startup; inspect installed custody and policy')
     return result
@@ -175,7 +147,7 @@ def exchange(command, expected, action, before_start):
     try:
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
-        raise VerificationBlocked('cannot launch WSL; check the Windows executable and WSL integration') from None
+        raise VerificationBlocked('cannot launch the installed Linux recovery client') from None
     with child:
         try:
             ready = receive_ready(child)
@@ -206,18 +178,19 @@ def helper(action, *, before_start=None):
     if action not in {'check', 'repair', 'confirm'}:
         raise RecoveryError('unsupported integrity helper action')
     expected = identity()
-    for attempt in range(2):
+    for attempt in range(len(RECONNECT_DELAYS) + 1):
         check_installation(expected)
-        command = root_command(['/usr/bin/timeout', '--kill-after=30s', '600s', '/usr/bin/python3', '-I',
-                                INSTALL + '/runtime_artifact_integrity.py', '--await-start', action])
         try:
-            value = exchange(command, expected, action, before_start)
+            value = exchange(local_command(action), expected, action, before_start)
             break
         except NoConnection:
-            if attempt or action == 'repair':
-                raise VerificationBlocked('WSL connection unavailable before integrity work; check host memory and WSL') from None
-            print('Console startup: WSL connection unavailable before integrity work, reconnecting once', flush=True)
-            wait_for_bridge()
+            if action == 'repair' or attempt == len(RECONNECT_DELAYS):
+                raise VerificationBlocked('local recovery unavailable before permission; inspect platform-recovery.socket') from None
+            delay = RECONNECT_DELAYS[attempt]
+            print(f'Console startup: waiting {delay}s for the local {action} connection. No work authorized.', flush=True)
+            time.sleep(delay)
+            if identity() != expected:
+                raise VerificationBlocked('integrity installation or boot changed while waiting')
     if any(value.get(key) != v for key, v in expected.items()) or identity() != expected:
         raise VerificationBlocked('integrity result does not match this boot, reviewed helper and policy')
     references = value.get('checked_references')
@@ -244,9 +217,11 @@ def helper(action, *, before_start=None):
 
 def install(run):
     """Operator/admin commissioning only, called AFTER exact Security acceptance."""
-    run(root_command(['/usr/bin/install', '-d', '-m', '0755', INSTALL]))
-    for source, name in ((SOURCE, 'runtime_artifact_integrity.py'), (POLICY, 'policy.json')):
-        run(root_command(['/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0644', str(source), INSTALL + '/' + name]))
+    installer = SOURCE.with_name('install_local_recovery.py')
+    arguments = ['/usr/bin/python3', '-IB', str(installer), str(os.getuid()),
+                 digest(TRANSPORT), digest(SOURCE), digest(POLICY)]
+    # Only explicit commissioning may cross Windows. Never install from startup.
+    run(installation_command(arguments))
     return helper('check')
 
 
@@ -458,7 +433,7 @@ def remember_check_failure(root, exc):
     save(root, {**current, 'state': 'operator-required', 'reason': str(exc),
                 'automatic_recheck': {'failure_stage': 'integrity-check', 'result': 'eligible',
                                       'failed_at': time.time(),
-                                      'attempted_boot_id': previous.get('attempted_boot_id') if isinstance(previous, dict) else None}})
+                                      'attempted_boot_id': previous.get('attempted_boot_id') if isinstance(previous, dict) else current.get('last_recheck_boot_id')}})
     return True
 
 
@@ -568,6 +543,20 @@ def runtime_fault(run):
     return False
 
 
+def healthy_record(current):
+    # Keep previous evidence separate from the current result. Retain the
+    # once-per-boot guard across successful checks and new incidents.
+    current = dict(current)
+    keys = ('state', 'reason', 'started_at', 'corrupt', 'repaired', 'controllers',
+            'completed_pods', 'automatic_recheck')
+    if any(k in current for k in keys[1:]):
+        evidence = {k: current.pop(k) for k in keys if k in current}
+        if 'automatic_recheck' in evidence:
+            current['last_recheck_boot_id'] = evidence['automatic_recheck'].get('attempted_boot_id')
+        current['previous_incident'] = evidence
+    return {**current, 'state': 'healthy'}
+
+
 def confirmed(root):
     try:
         value = helper('confirm')
@@ -579,7 +568,9 @@ def confirmed(root):
             current.pop('automatic_recheck', None)
             save(root, {**current, 'state': 'operator-required', 'reason': str(exc)})
         raise
-    save(root, {**journal(root), 'state': 'healthy', 'checked_images': value['checked_images'], 'confirmed_at': time.time()})
+    save(root, {**healthy_record(journal(root)), 'checked_images': value['checked_images'],
+                'confirmed_at': time.time(), 'checked_references': value['checked_references'],
+                'boot_id': value['boot_id']})
     return value
 
 
@@ -599,7 +590,7 @@ def maintenance(root, run, supervisor, *, revision=None):
     active = run(['systemctl', '--user', 'is-active', '--quiet', 'governance-console-cross-domain-console.service'], check=False).returncode == 0
     if not fault and active:
         if current['state'] == 'unresolved-runtime-fault':
-            save(root, {**current, 'state': 'healthy'})
+            save(root, healthy_record(current))
         return False
     if current['state'] == 'unresolved-runtime-fault':
         return False  # no repeated full scans for the same ongoing failure

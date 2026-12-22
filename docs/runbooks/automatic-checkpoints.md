@@ -76,20 +76,32 @@ A lock serializes all operations. Under normal operating conditions the targets 
   the operation. A remote merge can occur between polls. It cannot be
   intercepted before it happens by an offline workstation.
 
-### Volume capture on WSL
+### Volume capture on Linux
 
 The runner checks the entire enrollment against bound volumes first. It
-asks WSL to run the existing read-only tar command once for the named
+asks the installed Linux recovery worker to run the read-only archive command once for the named
 directories, in order. The operator process splits the compressed stream
 in private scratch space. Each volume still has its own archive with the
 same filename and relative paths. Keep space for the temporary stream
 alongside the archives. The command has a total time budget of three
 minutes per enrolled volume.
 
-With one or more volumes, hourly data capture makes two direct Windows
-process calls, for the host memory check and volume export. A full or
-deployment capture also reads the startup task. Source checks do none of
-these. These counts exclude database and remote requests.
+Only the Windows free-memory check remains a Windows process during hourly
+capture. Full and deployment captures also export the scheduled task.
+These calls are distinct from Windows drive I/O, remote and database requests.
+
+At installation, verify the enrolled namespace and claim pairs against the
+bound volumes. First commission the [local recovery socket](../../products/governance-operations-console/runbooks/operate-complete-runtime.md#automatic-artifact-integrity-and-recovery).
+The explicit enrollment command uses the existing Windows administrator
+path to pin exact local volume identities. The runtime client sends only a
+digest of the ordered list. The root worker independently checks current
+bindings and refuses changes, symlinks or mount roots. A missing or different
+enrollment stops the export. Inspect `platform-recovery.socket` and compare
+each bound volume with the approved inventory. After an authorized storage
+change, stop the timer, wait for writers, retain the former root-owned
+`volumes.json` outside the installation directory and enroll the reviewed
+set again. Verify both stores before resuming normal operation. Restore
+the former enrollment only if its bindings still match.
 
 A missing volume, unsafe member, interrupted transfer or failed archive
 check stops publication of that capture. Check enrollment, host health
@@ -124,6 +136,7 @@ changing a remote or changing storage requires inventory review.
 From the owner checkout run
 
 ```sh
+python3 -I scripts/platform_checkpoint.py enroll-volumes
 python3 -I scripts/platform_checkpoint.py install
 state="$HOME/.local/state/platform-core-recovery/automatic"
 python3 -I "$state/runner.py" full
@@ -133,8 +146,8 @@ journalctl --user -u platform-checkpoint.service -n 30
 
 The installer refuses custom hooks. It places a private copy of the runner
 outside the source tree. Reinstall after a reviewed upgrade. No secrets
-belong in Git. The current WSL operator uses the existing Windows interop
-path for read-only volume exports and existing local API credentials for
+belong in Git. The current operator uses the installed Linux socket
+for read-only volume exports and existing local API credentials for
 logical dumps and Vault snapshots. Keep the private staging area on trusted
 storage. Vault access can expire. Reauthenticate locally if the report
 requests it. A kernel fault or memory pressure pauses backup work. Check

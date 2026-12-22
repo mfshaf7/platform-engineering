@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import platform_checkpoint as b
+import local_recovery as local
 from restore_checkpoint_source import restore
 
 
@@ -317,6 +318,8 @@ class VolumeExport(unittest.TestCase):
         self.root = Path(temp.name)
         self.storage = self.root/"store"
         self.storage.mkdir()
+        self.enterContext(patch.object(local, 'STORAGE', self.storage))
+        self.enterContext(patch.object(b, 'CLIENT', Path('/usr/bin/true')))
         self.enterContext(patch.object(b, "VOLUME_ROOT", str(self.storage)))
         self.c = dict(distro="Test", db={}, volumes=[])
         self.pvs = []
@@ -354,11 +357,10 @@ class VolumeExport(unittest.TestCase):
         real_run = b.run
 
         def local_run(*cmd, **kw):
-            if cmd[0] == b.WSL:
+            if cmd[0] == "/usr/bin/python3":
                 calls.append(cmd)
-                self.assertEqual(cmd[:7], (b.WSL, "-d", "Test", "-u", "root", "--exec", "/usr/bin/tar"))
-                self.assertEqual(cmd[cmd.index("--")+1:], tuple(self.plan))
-                cmd = cmd[6:]  # Run the same tar as the test user.
+                self.assertEqual(cmd[:4], ("/usr/bin/python3", "-IB", b.CLIENT, "--export"))
+                cmd = local.volume_command(list(self.plan), cmd[4])
             return real_run(*cmd, **kw)
 
         with patch.object(b, "run", local_run):
@@ -417,7 +419,7 @@ class VolumeExport(unittest.TestCase):
             def simulate(*cmd, **options):
                 if cmd[0] == "kubectl":
                     return json.dumps(dict(items=self.pvs if cmd[2] == "pv" else [])).encode()
-                if cmd[0] == b.WSL:
+                if cmd[0] == "/usr/bin/python3":
                     if data is None:
                         raise RuntimeError("transfer interrupted")
                     options["out"].write(data)

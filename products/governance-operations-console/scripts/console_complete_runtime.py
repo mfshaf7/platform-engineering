@@ -2143,7 +2143,7 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
     write_resolved_policies(policy, activation)
     write_composition_supervisor(policy)
     journal.phase("integrity")
-    integrity = artifact_recovery.startup(STATE_ROOT, run,
+    artifact_recovery.startup(STATE_ROOT, run,
         revision=policy['security']['reviewed_revisions']['governance-operations-console'],
         on_recovery=lambda: journal.phase("repair"))
     journal.phase("models-and-workflows")
@@ -2203,7 +2203,7 @@ def activate_runtime(policy: dict[str, Any], journal: startup_log.StartupLog) ->
     result = status(policy, action="activate")
     print("Console core online; configured provider checks follow on the observation timer", flush=True)
     receipt('artifact-recovery', policy, {**artifact_recovery.journal(STATE_ROOT),
-        'state': 'healthy', 'checked_images': integrity['checked_images'], 'owner_data_preserved': True})
+        'owner_data_preserved': True})
     journal.finish("ready", revision=policy["security"]["reviewed_revisions"]["governance-operations-console"])
     scheduled_release.retire_previous(STATE_ROOT, installed_repo)
     return result

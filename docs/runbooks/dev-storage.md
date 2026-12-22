@@ -134,6 +134,9 @@ never runs a Docker prune.
 
 ## Shared Kubernetes images
 
+These manually authorized cleanup commands retain their existing WSL
+administration path. The recovery socket never grants image retirement.
+
 Keep offline requirements pinned. Inspect held entries and the private
 inventory log before applying a batch. The plan lists preliminary candidates.
 The installed helper rechecks the current inventories and public immutable

@@ -47,3 +47,5 @@ The Workspace Intake source identity is defined by
   link the corresponding change record.
 - Superseded ADRs should say so clearly near the top.
 - New ADRs should use [TEMPLATE.md](TEMPLATE.md).
+
+- [Local recovery socket](ADR-033-local-recovery-socket.md)

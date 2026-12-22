@@ -54,7 +54,7 @@ def images(apply):
     for name in ('runtime_artifact_integrity.py', 'dev_storage_images.py'):
         require(sha(INSTALL/name) == sha(HERE/name), 'review installed image helper')
     action = 'apply' if apply else 'plan'
-    command = [backup.WSL, '-d', 'Platform-Core', '-u', 'root', '--exec',
+    command = ['/mnt/c/Windows/System32/wsl.exe', '-d', 'Platform-Core', '-u', 'root', '--exec',
                '/usr/bin/timeout', '-k', '15', '300', '/usr/bin/python3', '-IB',
                str(INSTALL/'dev_storage_images.py'), action]
     log = STATE / f'images-{time.time_ns()}.log'

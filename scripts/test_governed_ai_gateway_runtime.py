@@ -98,6 +98,23 @@ class GatewayRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "regular file"):
             prepare_audit_ledger(self.audit_root)
 
+    def test_standalone_launch_cannot_replace_console_when_overlay_is_missing(self):
+        import json
+        for name, value in (("GOVERNED_AI_ROUTING_MODE", "managed"), ("GOVERNED_AI_ROUTING_MODE", "disabled"),
+                            ("GOVERNED_AI_MODEL_MANAGEMENT_POLICY_PATH", "/app/owner.json")):
+            current = {"spec": {"template": {"spec": {"containers": [
+                {"name": "gateway", "env": [{"name": name, "value": value}]}]}}}}
+            result = subprocess.run(["bash", "-c", """
+source dev-integration/profiles/governed-ai-gateway/scripts/common.sh
+kubectl_cmd() { echo "$*" >&2; echo "$CURRENT"; }
+apply_runtime_manifest
+"""], cwd=REPO_ROOT, capture_output=True, text=True,
+                env={**os.environ, "CURRENT": json.dumps(current), "DEVINT_GAI_MODEL_MANAGEMENT_OVERLAY": "",
+                     "DEVINT_STATE_ROOT": str(self.audit_root)})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("belongs to the Console", result.stderr)
+            self.assertNotIn("apply -f", result.stderr)
+
     def test_rendered_gateway_admits_only_probe_and_composed_oos(self) -> None:
         state_root = self.audit_root / "profile-state"
         trusted_namespace = "runner-bounded-oos-namespace"
@@ -380,6 +397,26 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertFalse(readiness["ready"])
         self.assertEqual(readiness["ready_profile_ids"], [])
 
+    def test_only_explicit_standalone_startup_can_build_direct_adapters(self):
+        import json
+        from unittest.mock import patch
+        path = self.audit_root / "profiles.json"
+        path.write_text(json.dumps(selections()))
+        with patch.dict(os.environ, {"GOVERNED_AI_PROFILE_SELECTIONS_PATH": str(path),
+                                    "GOVERNED_AI_AUDIT_ROOT": str(self.audit_root)}, clear=True):
+            with self.assertRaises(ValueError):
+                GatewayRuntime.from_environment()
+            os.environ["GOVERNED_AI_ROUTING_MODE"] = "disabled"
+            disabled = GatewayRuntime.from_environment()
+            self.assertFalse(disabled.adapters)
+            self.assertFalse(disabled.readiness()["ready"])
+            self.assertEqual(disabled.invoke({})[1]["reasons"], ["routing-disabled"])
+            os.environ["GOVERNED_AI_ROUTING_MODE"] = "standalone"
+            self.assertTrue(GatewayRuntime.from_environment().adapters)
+            with patch("gateway_app.ModelManagement.from_environment", return_value=object()):
+                with self.assertRaises(ValueError):
+                    GatewayRuntime.from_environment()
+
     def test_policy_readiness_follows_each_effective_route_without_claiming_inference(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -403,14 +440,19 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertTrue(observed["profiles"][name]["policy_ready"])
         self.assertTrue(observed["profiles"]["another-preset"]["policy_ready"])
         self.assertFalse(any(call.args[1].startswith("another-preset/") for call in config.selection.call_args_list))
-        self.assertFalse(observed["profiles"][name]["ready"])
-        self.assertEqual(observed["profiles"][name]["failure"], "provider-integrity-failed")
-        self.assertEqual(observed["ready_profile_ids"], [])
+        self.assertTrue(observed["profiles"][name]["ready"])
+        self.assertIsNone(observed["profiles"][name]["failure"])
+        self.assertIn(name, observed["ready_profile_ids"])
+        self.assertNotIn("upstream_model", observed)
+        self.assertNotIn("provider_runtime_version", observed["selected_binding"])
+        self.assertIn("profile_registry_digest", observed["selected_binding"])
+        adapter.verify_binding.assert_not_called()
         self.assertEqual(adapter.calls, [])
         config.selection.return_value = None
         self.assertFalse(runtime.readiness()["profiles"][name]["policy_ready"])
         adapter.verify_binding.side_effect = None
-        self.assertTrue(runtime.readiness()["profiles"][name]["policy_ready"])
+        self.assertEqual(runtime.readiness()["profiles"][name]["failure"], "model-not-configured")
+        adapter.verify_binding.assert_not_called()
         config.selection.side_effect = ConfigurationError("invalid-selection", "unsupported effort")
         self.assertFalse(runtime.readiness()["profiles"][name]["policy_ready"])
         token.unlink()

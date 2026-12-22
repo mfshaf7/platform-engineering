@@ -49,9 +49,12 @@ unresolved original invocation. Business/source acceptance remains with OOS.
 ## Consequences
 
 Defaults and overrides can change without changing execution code or the
-Security-accepted source tree. Source-selected bindings remain the explicit
-legacy choice when no runtime selection is configured. Old invocation wires
-remain valid; callers negotiate effective selection evidence separately.
+Security-accepted source tree. The 22 December 2026 routing revision retires
+the original implicit selection in managed installations. An unassigned
+workflow stops before provider dispatch, including after a restore. The
+standalone gateway test keeps its reviewed binding in isolation. Existing
+invocation identities and receipts retain their meaning. Callers negotiate
+effective selection evidence separately.
 
 One shared local-provider inference slot and one shared Codex process slot
 bound concurrency. Managed local calls unload after completion. Codex provides

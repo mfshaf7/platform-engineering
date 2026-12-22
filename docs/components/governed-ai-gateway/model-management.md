@@ -16,7 +16,7 @@ permissions. Expanding protocols, endpoints or task/data authority remains a
 reviewed policy change. Model output never grants source or mutation authority.
 
 The original profile bindings and their local-only source notes continue to
-describe the legacy source-selected route. Epic 1313 separately reviews the
+describe the standalone test only. Epic 1313 separately reviews the
 managed backend policy for the same existing caller/data/task/output scopes;
 that exact composed acceptance is required for any alternative provider or
 model. It does not activate the pending direct OpenAI API route or qualify
@@ -24,9 +24,11 @@ private-client data. The commissioning source, account lease and rollback
 procedure extend [the complete Console runtime](../../../products/governance-operations-console/runbooks/operate-complete-runtime.md).
 
 `GOVERNED_AI_MODEL_MANAGEMENT_POLICY_PATH` selects the accepted non-secret owner
-policy. With no selected policy, legacy invocation behavior remains and the
-management routes report `model-management-not-commissioned`. Never select a
-policy merely to bypass commissioning. The existing owner runner must bind the
+policy. Managed startup requires this policy. The standalone test uses
+`GOVERNED_AI_ROUTING_MODE=standalone` and rejects a management policy. A
+disabled gateway cannot invoke either route. The standalone runner refuses
+to overwrite a managed or disabled installation. Never select a policy
+merely to bypass commissioning. The existing owner runner must bind the
 exact accepted source/image, policy, credential projection and network controls.
 
 The closed policy contains `schema_version: 1`, `caller_id`, `operator_id`,
@@ -71,8 +73,12 @@ Use the Console Model Operations controls after composed commissioning:
    revision. Current permissions are checked again; history cannot restore
    revoked authority. Configuration rollback does not replace source rollback.
 
-A null default preserves source-selected bindings. An absent override inherits
-the default; an explicit null override selects that task's source binding.
+On first install register a model before assigning it. A null default leaves
+inheriting workflows unassigned. An absent override inherits the parent when
+available, otherwise the default. An explicit null override stops inheritance.
+These rules also apply to retained revisions. With no model, a new invocation
+records `model-not-configured` and zero attempts. Replaying that request returns
+the original decision. Start a new request after assigning a model.
 Effort values preserve their native JSON type. Codex advertises strings; Ollama
 may advertise booleans or model-defined strings. Missing Ollama thinking
 metadata permits only the model-default null choice. Private reasoning is never
@@ -141,7 +147,10 @@ to repair a conflict. Sign-in restart reads only matching native owner Vault
 provenance; it does not adopt the interactive Codex session.
 
 With management commissioned, `/readyz` separately reports management API
-availability. Its source-binding provider checks retain their existing meaning.
+availability and per-profile routing readiness. It reads one settings snapshot
+and checks all authorized tasks without probing the standalone provider.
+The profile and access policy digests identify the approved policy. The
+recorded attempts identify the actual provider and model, if any.
 Management stays reachable for sign-in or repair when providers are unavailable.
 Neither API readiness nor a historical registration proves current entitlement
 or actual workflow completion. Routine readiness never starts Codex or infers.
@@ -282,6 +291,8 @@ The backend registry read reports which saved settings each workflow uses.
 The routing projection binds the complete task list to the configuration
 revision and digest. Source editor assistance first uses a direct override,
 then the parent source-authoring override, then the system default.
-An explicit null override selects the existing purpose-profile binding.
+An explicit null override blocks that workflow. The gateway sets
+`routing.unassigned_behavior` to `block` for this revision. During mixed
+upgrades a missing confirmation leaves empty choices unverified.
 The Broker discards a projection from a different configuration revision.
 A routing read does not test models or contact a provider.

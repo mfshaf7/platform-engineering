@@ -31,57 +31,43 @@ Current denied posture:
 - no autonomous workspace truth mutation
 - no workspace consumer use until its independent activation gate is complete
 
-Readiness observes actual provider version and model digest with metadata-only,
-one-second-per-request, no-retry probes shared across identical bindings.
-Policy eligibility remains separate: an eligible profile is not ready when the
-provider is unavailable or its version/digest differs. No model inference or
-automatic profile update occurs during readiness; invocation repeats integrity
-validation immediately before inference.
-
-The source-selected dev-integration binding is host Ollama `0.40.11` with
-`qwen3:8b` pinned by full digest. The adapter disables thinking, supplies no
-tools, enforces a strict classification schema, and bounds input size,
-concurrency, timeout, retry, context, and output tokens. The OpenAI binding is
-preserved as an inactive future route.
-
-The source foundation for operator configuration and native Codex/Ollama
-selection extends this same gateway under
-[ADR-030](../../decisions/adr/ADR-030-configurable-ai-task-routing.md).
-Its [management surface](model-management.md) separates reviewed profile
-permissions from revisioned defaults, task overrides and explicit fallbacks.
-That extension requires composed Security acceptance and owner commissioning;
-the legacy source binding below remains the path without a commissioned policy.
-
-One runtime instance resolves the complete reviewed profile registry for one
-environment. A request can select only an exact resolved profile and an allowed
-task contract for its authenticated caller; it cannot discover profiles or
-substitute tasks at request time. The resolver records each selected profile,
-environment, binding, provider route, model identity, task schema, source
-contract digests, and explicit `fail-closed-no-implicit-fallback` posture as a
-deterministic evidence object. Pod readiness means that at least one profile is
-independently eligible to serve; suspending one profile does not remove another
-eligible profile from service. Readiness also exposes each profile state and the
-legacy intake compatibility state separately. Invocation audits carry the
-selected profile and task evidence.
-
 ## Model
 
-```mermaid
-flowchart LR
-    Registry[Profile registry + access-plane contract]
-    Resolver[Profile registry resolver]
-    Consumer[Governed consumer]
-    Gateway[governed-ai-gateway]
-    Audit[Audit ledger]
-    Provider[Provider or provider adapter]
+The [managed Console](model-management.md) applies [ADR-030](../../decisions/adr/ADR-030-configurable-ai-task-routing.md)
+within the existing profile and access policies. One request uses one settings
+revision. An absent choice inherits. An explicit empty choice blocks that task
+and any editor inheriting it. Only an eligible pre-submission failure can try
+the next registered backup. Replays retain the original outcome.
 
-    Registry --> Resolver
-    Resolver -->|per-profile bindings + evidence| Gateway
-    Consumer -->|profile + caller + task + schema| Gateway
-    Gateway --> Audit
-    Gateway -. controlled provider path .-> Provider
-    Consumer -. denied direct egress .-> Provider
+```mermaid
+flowchart TD
+    Request[Workflow request] --> Policy{Caller, data, task and profile allowed?}
+    Policy -->|No| Denied[Record denial]
+    Policy -->|Yes| Choice[Workflow setting, then parent, then default]
+    Choice -->|Empty| Block[Record no assignment and zero attempts]
+    Choice -->|Registered model| Check[Check provider, model and effort]
+    Check -->|Ready| Run[Request and validate output]
+    Check -->|Busy or unavailable before submission| Backup{Explicit backup left?}
+    Backup -->|Yes| Check
+    Backup -->|No| Stop[Record failure]
+    Check -->|Integrity failure| Stop
+    Run --> Audit[Record actual attempts and outcome]
+    Block --> Audit
+    Denied --> Audit
+    Stop --> Audit
 ```
+
+The management API remains available for setup without a provider. Readiness
+checks audit storage, the owner credential and a single configuration revision.
+Each profile reports whether its authorized tasks have valid registered routes.
+Model Operations separately checks provider availability, registration metadata
+and recent results. A matching version alone cannot establish inference.
+
+The separate standalone test pins host Ollama `0.40.11` and the full digest
+of `qwen3:8b`. Only this mode probes the pinned version and digest on readiness.
+The Console cannot select it as a default or fallback. Losing its management
+policy prevents managed startup. Removing management authority disables
+inference until an approved reactivation.
 
 The provider sentinel remains a negative bypass target. Positive proof uses the
 real local Ollama route; the consumer namespace cannot reach either the

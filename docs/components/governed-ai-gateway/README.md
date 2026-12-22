@@ -33,13 +33,17 @@ The gateway is not:
 - dev-integration namespace: `devint-governed-ai-gateway-<operator>`
 - Argo application: none
 - stage/prod deployment: none
-- source-selected local provider: host Ollama `0.40.11` with pinned `qwen3:8b` digest
+- standalone test provider: host Ollama `0.40.11` with pinned `qwen3:8b` digest
 - provider credentials: none for the local route; future paid credentials remain gateway-custodied
 - audit ledger: local PVC-backed dev-integration ledger only
 - direct consumer provider egress: denied by the dev-integration network-policy
   proof
 
-The runtime proves a real bounded Ollama invocation, caller identity capture,
+The managed Console selects only registered models. Its permission profiles
+authorize access, and the [routing diagram](architecture.md#model) shows how
+settings, empty choices and fallback determine the provider.
+
+The standalone test proves a real bounded Ollama invocation, caller identity capture,
 model and runtime integrity, deterministic selected-binding evidence, strict
 provider output, audit emission, and gateway-only consumer egress in
 dev-integration. The new Model Operations and revisioned routing extension
@@ -47,7 +51,7 @@ remain separately gated by Epic 1313 review and commissioning.
 
 ## Selected Model Profiles
 
-`intake-classifier-v1` is a provider-neutral logical profile. Dev-integration
+`intake-classifier-v1` is a provider-neutral logical profile. The standalone test
 selects `qwen3:8b` through the local Ollama route. The OpenAI Responses API and
 `gpt-5.6-terra` binding remains recorded as an inactive future paid route under
 separate activation work.

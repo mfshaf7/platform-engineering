@@ -15,6 +15,7 @@ import tempfile
 import yaml
 
 ACCOUNT_PATH = "components/governed-ai-gateway/dev-integration/codex-account"
+API_PROVIDERS = ("claude-api", "deepseek-api", "glm-api")
 API_CREDENTIAL_PREFIX = "components/governed-ai-gateway/dev-integration/api-connections"
 VAULT_POLICY = "governed-ai-codex-account"
 GATEWAY_SECRET = "governed-ai-model-management"
@@ -170,7 +171,7 @@ def owner_policy(repo_root, operator_id, *, lifecycle_policy=None):
                 "vault": {"address": "http://vault.vault.svc.cluster.local:8200", "mount": "kv", "path": ACCOUNT_PATH,
                           "token_file": "/run/model-management/vault-token"}, "allowed_tasks": tasks},
         },
-        "api_connections": {"providers": ["claude-api", "deepseek-api", "glm-api"], "allowed_tasks": tasks,
+        "api_connections": {"providers": list(API_PROVIDERS), "allowed_tasks": tasks,
             "vault": {"address": "http://vault.vault.svc.cluster.local:8200", "mount": "kv", "prefix": API_CREDENTIAL_PREFIX,
                       "token_file": "/run/model-management/vault-token"}},
     }
@@ -260,6 +261,8 @@ def patch_manifest(manifest, overlay):
         "limits": {"cpu": overlay["cpu_limit"], "memory": overlay["memory_limit"], "ephemeral-storage": "1Gi"}},
         securityContext={"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}})
     container.setdefault("readinessProbe", {"httpGet": {"port": 8080}})["httpGet"]["path"] = "/healthz"
+    container["env"] = [item for item in container["env"] if item["name"] != "GOVERNED_AI_ROUTING_MODE"]
+    container["env"].append({"name": "GOVERNED_AI_ROUTING_MODE", "value": "managed"})
     container["env"].append({"name": "GOVERNED_AI_MODEL_MANAGEMENT_POLICY_PATH", "value": "/app/model-management-policy.json"})
     # Reuse the renderer's actual resolved host route, rather than assuming
     # host.docker.internal resolves inside every pod.
@@ -357,6 +360,8 @@ def disable(policy, *, state_root, namespace, run):
             "volumeMounts": [{"mountPath": "/run/model-management", "$patch": "delete"}]}],
             "volumes": [{"name": name, "$patch": "delete"} for name in volumes]}
         if deployment == "governed-ai-gateway":
+            # Revoking the Console authority must never select a standalone provider.
+            spec["containers"][0]["env"].append({"name": "GOVERNED_AI_ROUTING_MODE", "value": "disabled"})
             spec["initContainers"] = [{"name": "model-owner-projection", "$patch": "delete"}]
         run(["k3s", "kubectl", "-n", ns, "patch", "deployment", deployment, "--type=strategic", "--patch-file=/dev/stdin"],
             input_value=json.dumps({"spec": {"template": {"spec": spec}}}))

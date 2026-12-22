@@ -23,6 +23,12 @@ need_cmd python3
 
 wait_for_runtime_ready
 
+# Never send the standalone smoke prompts to a user's configured providers.
+mode="$(kubectl_cmd -n "${NAMESPACE}" get deployment "${GATEWAY_DEPLOYMENT}" -o 'jsonpath={.spec.template.spec.containers[?(@.name=="gateway")].env[?(@.name=="GOVERNED_AI_ROUTING_MODE")].value}')"
+if [[ "${mode}" != standalone ]]; then
+  echo "Standalone proof requires a standalone gateway. Check managed models through Model Operations." >&2
+  exit 2
+fi
 probe_json="$(run_consumer_probe)"
 
 gateway_json="$(

@@ -237,14 +237,15 @@ In Manage requests, open the approved request and check its implementation.
 A merged review confirms source only. For an active profile, the gateway must
 report the reviewed policy digests, active state, eligibility, working audit
 storage and a valid route for every task. Each preset uses its base capability
-for routing. Tasks without a configured route still require the original
-provider version and model digest to match.
+for routing. In the managed Console an unassigned task has no provider. A
+permission profile never supplies a substitute. Check **Models & routing**
+for the selected workflow, its parent when applicable and the system default.
 
-In gateway readiness, `policy_ready` records that check for the loaded policy.
-The separate `ready` and `failure` fields still report the original binding.
-A managed route can be valid while the original binding is outdated. Check
-the selected provider separately and confirm actual use from the invocation
-record. A valid route alone cannot establish account access or inference.
+In managed gateway readiness, `policy_ready` and per-profile `ready` report
+whether the policy and configured tasks can be used. Provider health remains
+separate. Verify the registered identity, then check the invocation receipt for
+actual use. Only the separate standalone test checks its pinned provider in
+readiness. See [gateway routing](../components/governed-ai-gateway/architecture.md#model).
 
 If the result is uncertain, reopen the same request. Reconcile the active
 policy or start a reviewed rollback from its original receipt. Rollback

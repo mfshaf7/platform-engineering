@@ -108,6 +108,7 @@ class GatewayRuntime:
         provider_base_url: str | None = None,
         adapters: dict[str, Any] | None = None,
         management: ModelManagement | None = None,
+        disabled: bool = False,
     ) -> None:
         self.selections = selections
         self.profiles = selections["profiles"]
@@ -124,22 +125,12 @@ class GatewayRuntime:
             profile["runtime_limits"]["max_request_bytes"]
             for profile in self.profiles.values()
         )
-        self.adapters = adapters or self._build_adapters(provider_base_url)
+        if disabled and management is not None:
+            raise ValueError("Disabled routing cannot have model management.")
+        self.disabled = disabled
+        self.adapters = {} if management or disabled else adapters or self._build_adapters(provider_base_url)
         self.routing = TaskRouting(management.configuration, InvocationJournal(audit_root / "invocations"),
-                                   self._routed_adapter, management.configuration.record_outcome) if management else None
-
-    def _routed_adapter(self, model, effort, limits):
-        if model["backend_id"].startswith("source-binding:"):
-            adapter = self.adapters[model["backend_id"].removeprefix("source-binding:")]
-            if isinstance(adapter, OllamaAdapter):
-                # Reuse the same concurrency gates while applying the selected
-                # permission preset's stricter per-invocation limits.
-                adapter = copy.copy(adapter)
-                adapter.timeout_seconds = min(adapter.timeout_seconds, limits["timeout_seconds"])
-                adapter.max_output_tokens = min(adapter.max_output_tokens, limits["max_output_tokens"])
-                adapter.retry_count = 0
-            return adapter
-        return self.management.adapter(model, effort, limits)
+                                   management.adapter, management.configuration.record_outcome) if management else None
 
     @classmethod
     def from_environment(cls) -> "GatewayRuntime":
@@ -151,18 +142,21 @@ class GatewayRuntime:
         )
         selections = json.loads(selections_path.read_text(encoding="utf-8"))
         audit_root = Path(os.environ.get("GOVERNED_AI_AUDIT_ROOT", "/var/lib/governed-ai-gateway"))
+        mode = os.environ.get("GOVERNED_AI_ROUTING_MODE", "managed")
+        if mode not in {"standalone", "managed", "disabled"}:
+            raise ValueError("Unknown gateway routing mode.")
+        management = ModelManagement.from_environment(selections, audit_root / "model-management")
+        if (mode == "managed") != (management is not None):
+            raise ValueError("The gateway routing mode and model management policy must agree.")
         return cls(
             selections=selections,
-            audit_root=Path(
-                os.environ.get(
-                    "GOVERNED_AI_AUDIT_ROOT", "/var/lib/governed-ai-gateway"
-                )
-            ),
+            audit_root=audit_root,
+            disabled=mode == "disabled",
             compatibility_profile_id=os.environ.get(
                 "GOVERNED_AI_COMPATIBILITY_PROFILE_ID", "intake-classifier-v1"
             ),
             provider_base_url=os.environ.get("GOVERNED_AI_OLLAMA_BASE_URL"),
-            management=ModelManagement.from_environment(selections, audit_root / "model-management"),
+            management=management,
         )
 
     def _build_adapters(self, provider_base_url: str | None) -> dict[str, OllamaAdapter]:
@@ -178,13 +172,9 @@ class GatewayRuntime:
                 expected_digest=profile["model_digest"],
                 expected_runtime_version=profile["runtime_version"],
                 timeout_seconds=limits["timeout_seconds"],
-                retry_count=0 if self.management else limits["retry_count"],
+                retry_count=limits["retry_count"],
                 max_concurrency=limits["max_concurrency"],
                 max_output_tokens=limits["max_output_tokens"],
-                conservative_completion=bool(self.management),
-                max_response_bytes=65536 if self.management else None,
-                shared_provider_limit=bool(self.management),
-                keep_alive=0 if self.management else "5m",
             )
         return adapters
 
@@ -210,8 +200,14 @@ class GatewayRuntime:
             "latest": json.loads(lines[-1]) if lines else None,
         }
 
-    @staticmethod
-    def selected_binding_evidence(profile: dict[str, Any]) -> dict[str, Any]:
+    def selected_binding_evidence(self, profile: dict[str, Any]) -> dict[str, Any]:
+        if self.management or self.disabled:
+            # The receipt identifies the admitted policy. Only invocation evidence
+            # can identify which registered provider actually received a request.
+            return {key: profile[key] for key in (
+                "profile_id", "profile_status", "environment", "profile_registry_digest",
+                "access_plane_digest", "selection_digest", "selection_ref", "activation_eligible",
+            )}
         fields = (
             "profile_id",
             "profile_status",
@@ -236,30 +232,68 @@ class GatewayRuntime:
         evidence["provider_runtime_version"] = evidence.pop("runtime_version")
         return evidence
 
-    def _policy_ready(self, profile_id, direct_ready, snapshot):
-        """Validate task routing without invoking a model or claiming provider health."""
+    def _route_failure(self, profile_id, snapshot):
+        """Check the same tasks as invocation without contacting a provider."""
         profile = self.profiles[profile_id]
         base_id = profile.get("capability_id", profile_id)
         base = self.profiles.get(base_id)
         if (not base or base.get("capability_id", base_id) != base_id or
                 not base["activation_eligible"] or not profile["activation_eligible"] or
                 not profile["task_contracts"]):
-            return False
+            return "profile-ineligible"
         for kind in profile["task_contracts"]:
             if kind not in base["task_contracts"]:
-                return False
+                return "profile-ineligible"
             try:
-                # Invocation resolves a preset against the base capability's task.
-                route = self.management.configuration.selection(snapshot, base_id + "/" + kind)
-            except (ConfigurationError, KeyError):
-                return False
-            if route is None and base_id not in direct_ready:
-                return False
-        return True
+                if self.management.configuration.selection(snapshot, base_id + "/" + kind) is None:
+                    return "model-not-configured"
+            except ConfigurationError as error:
+                return error.code
+            except (KeyError, TypeError):
+                return "invalid-configuration"
+        return None
+
+    def _managed_readiness(self, audit_ready):
+        snapshot = None
+        try:
+            if self.management and Path(self.management.authority["token_file"]).read_text().strip():
+                snapshot = self.management.configuration.snapshot()
+        except (OSError, ValueError, ConfigurationError, KeyError):
+            pass
+        failure = "routing-disabled" if self.disabled else "model-management-unavailable"
+        if snapshot is None:
+            management_state = {"ready": False, "failure": failure}
+        else:
+            management_state = {"ready": True, "configuration_revision": snapshot["revision"],
+                                "provider_availability": "requires-explicit-verification-or-invocation"}
+        profiles = {}
+        for name, profile in sorted(self.profiles.items()):
+            reason = failure if snapshot is None else self._route_failure(name, snapshot)
+            if not audit_ready:
+                reason = "audit-storage-unavailable"
+            profiles[name] = {
+                "status": profile["profile_status"],
+                "activation_allowed": profile["profile_activation_allowed"],
+                "activation_eligible": profile["activation_eligible"],
+                "ready": reason is None, "policy_ready": reason is None, "failure": reason,
+                "task_kinds": sorted(profile["task_contracts"]),
+            }
+        return {
+            # A fresh installation must be reachable to register its first model.
+            "ready": audit_ready and management_state["ready"],
+            "audit_storage_ready": audit_ready,
+            "model_management": management_state,
+            "ready_profile_ids": [name for name, state in profiles.items() if state["ready"]],
+            "profiles": profiles,
+            "selected_binding": self.selected_binding_evidence(self.profiles[self.compatibility_profile_id]),
+            "raw_provider_token_projected": False,
+        }
 
     def readiness(self) -> dict[str, Any]:
-        compatibility = self.profiles[self.compatibility_profile_id]
         audit_ready = self.audit_storage_ready()
+        if self.management or self.disabled:
+            return self._managed_readiness(audit_ready)
+        compatibility = self.profiles[self.compatibility_profile_id]
         # Eligibility is policy truth; readiness also observes actual provider
         # version and model digest. Share one bounded metadata probe across
         # identical bindings, without inference or an unbounded retry loop.
@@ -297,33 +331,15 @@ class GatewayRuntime:
                 "activation_allowed": profile["profile_activation_allowed"],
                 "activation_eligible": profile["activation_eligible"],
                 "ready": profile_id in ready_profile_ids,
+                "policy_ready": profile_id in ready_profile_ids,
                 "failure": provider_states[profile_id][1],
                 "task_kinds": sorted(profile["task_contracts"]),
             }
             for profile_id, profile in sorted(self.profiles.items())
         }
-        management_state = None
-        if self.management:
-            try:
-                snapshot = self.management.configuration.snapshot()
-                token_present = bool(Path(self.management.authority["token_file"]).read_text().strip())
-                management_state = {"ready": token_present, "configuration_revision": snapshot["revision"],
-                                    "provider_availability": "requires-explicit-verification-or-invocation"}
-            except (OSError, ConfigurationError, KeyError):
-                management_state = {"ready": False, "failure": "model-management-unavailable"}
-        for profile_id, state in profile_states.items():
-            # Keep ready/failure as the direct binding observation for existing
-            # consumers. Policy application and live inference are separate facts.
-            state["policy_ready"] = state["ready"] if self.management is None else bool(
-                audit_ready and management_state["ready"]
-                and self._policy_ready(profile_id, ready_profile_ids, snapshot))
         return {
-            # The management API must stay reachable to repair selection or
-            # sign in when every selected provider is unavailable. This is API
-            # readiness, not a claim of provider entitlement or successful AI.
-            "ready": audit_ready and (bool(ready_profile_ids) or bool(management_state and management_state["ready"])),
+            "ready": audit_ready and bool(ready_profile_ids),
             "audit_storage_ready": audit_ready,
-            **({"model_management": management_state} if management_state is not None else {}),
             "ready_profile_ids": ready_profile_ids,
             "profile_id": compatibility["profile_id"],
             "profile_status": compatibility["profile_status"],
@@ -345,6 +361,13 @@ class GatewayRuntime:
         }
 
     def provider_custody(self) -> dict[str, Any]:
+        if self.management or self.disabled:
+            return {
+                "routing_mode": "disabled" if self.disabled else "managed",
+                "consumer_provider_credentials_allowed": False,
+                "provider_secret_projected_to_consumers": False,
+                "token_value_projected": False,
+            }
         compatibility = self.profiles[self.compatibility_profile_id]
         return {
             "provider_credential_required": compatibility["credential_required"],
@@ -372,7 +395,12 @@ class GatewayRuntime:
     def invoke(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if not self.audit_storage_ready():
             return 503, {"policy_decision": "deny", "reasons": ["audit-storage-unavailable"]}
-        snapshot = self.management.configuration.snapshot() if self.management else None
+        if self.disabled:
+            return 503, {"policy_decision": "deny", "reasons": ["routing-disabled"]}
+        try:
+            snapshot = self.management.configuration.snapshot() if self.management else None
+        except (ConfigurationError, OSError):
+            return 503, {"policy_decision": "deny", "reasons": ["configuration-unavailable"]}
         decision = self.policy.evaluate(request)
         base = decision.profile
         if base and base.get("capability_id", base["profile_id"]) != base["profile_id"]:
@@ -530,10 +558,9 @@ class GatewayRuntime:
         if attempts:
             selected = attempts[-1]
             backend_id = selected["backend_id"]
-            event_base.update(upstream_provider=self.management.configuration.backends.get(backend_id, {}).get(
-                "provider", decision.profile["provider"]),
-                provider_route=decision.profile["provider_route"] if backend_id.startswith("source-binding:") else backend_id,
-                upstream_model=selected["model"])
+            backend = self.management.configuration.backends.get(backend_id, {})
+            event_base.update(upstream_provider=backend.get("provider"), provider_route=backend_id,
+                              upstream_model=selected["model"])
         event = self.append_audit({**event_base, "effective_selection": selection,
                                    "outcome": failure or "suggestion-produced",
                                    "provider_schema_valid": failure is None,
@@ -571,6 +598,7 @@ class GatewayRuntime:
         correlation_id: str | None,
     ) -> dict[str, Any]:
         profile = decision.profile or {}
+        provider = {} if self.management else profile
         task = decision.task or {}
         model_safe_packet = decision.input_payload.get("model_safe_packet")
         return {
@@ -587,11 +615,11 @@ class GatewayRuntime:
             ),
             "requested_profile_id": request.get("profile_id"),
             "invocation_path": profile.get("invocation_path"),
-            "upstream_provider": profile.get("provider"),
-            "provider_route": profile.get("provider_route"),
-            "upstream_model": profile.get("upstream_model"),
-            "upstream_model_digest": profile.get("model_digest"),
-            "provider_runtime_version": profile.get("runtime_version"),
+            "upstream_provider": provider.get("provider"),
+            "provider_route": provider.get("provider_route"),
+            "upstream_model": provider.get("upstream_model"),
+            "upstream_model_digest": provider.get("model_digest"),
+            "provider_runtime_version": provider.get("runtime_version"),
             "prompt_version": task.get("prompt_version"),
             "task_kind": task.get("task_kind"),
             "task_contract_ref": task.get("contract_ref"),

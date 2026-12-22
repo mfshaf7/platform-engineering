@@ -411,6 +411,7 @@ class DevIntegrationRunnerTests(unittest.TestCase):
                 },
             )
             self.assertIn("launchable: false", result.stdout)
+            self.assertIn("standalone test settings", result.stdout)
             # Status must report the declared lifecycle, not require activation.
             selection = json.loads(subprocess.check_output([
                 sys.executable,
@@ -569,6 +570,7 @@ class DevIntegrationRunnerTests(unittest.TestCase):
                 item["name"]: item["value"]
                 for item in gateway["spec"]["template"]["spec"]["containers"][0]["env"]
             }
+            self.assertEqual(env["GOVERNED_AI_ROUTING_MODE"], "standalone")
             self.assertRegex(
                 env["GOVERNED_AI_OLLAMA_BASE_URL"],
                 r"^http://\d{1,3}(?:\.\d{1,3}){3}:11434$",

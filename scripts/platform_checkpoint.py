@@ -382,15 +382,97 @@ def capture_host(c, target, full):
     run("vault", "operator", "raft", "snapshot", "inspect", "-details", dest/"vault.snap")
 
 
-def healthy(c, heavy):
+FAULT = re.compile(r"segfault|invalid opcode|general protection|ext4-fs error|I/O error|"
+                   r"oom.kill|out of memory|hardware error|machine check|memory failure|Oops:|BUG:|"
+                   r"device offline error|Aborting journal on device", re.I)
+BLOCKS = Path("/sys/class/block")
+EXT4 = Path("/sys/fs/ext4")
+UUIDS = Path("/dev/disk/by-uuid")
+MOUNTS = Path("/proc/self/mountinfo")
+
+
+def docker_recovery(log, faults):
+    """Accept for review only the detach, replay and CLI remount sequence on WSL."""
+    why = "unresolved kernel fault, backup paused for investigation"
+    # Match whole kernel messages. Never guess by disk letter, age or an error substring.
+    disk = re.fullmatch(r"device offline error, dev (sd[a-z]+), sector \d+ op 0x1:\(WRITE\) .*", faults[0])
+    require(disk is not None, why)
+    old = disk[1]
+    writes = rf"device offline error, dev {old}, sector \d+ op 0x1:\(WRITE\) .*"
+    require(len(faults) >= 5 and faults[1] == f"Aborting journal on device {old}-8." and
+            all(re.fullmatch(writes, f) for f in faults[2:-3]) and
+            re.fullmatch(rf"Buffer I/O error on dev {old}, logical block \d+, lost sync page write", faults[-3]) and
+            faults[-2] == f"JBD2: I/O error when updating journal superblock for {old}-8.", why)
+    iso = re.fullmatch(r"I/O error, dev (loop\d+), sector \d+ op 0x0:\(READ\) .*", faults[-1])
+    require(iso is not None and not (BLOCKS/old).exists(), why)
+    loop = iso[1]
+    tail = log.rsplit(faults[-1], 1)[-1]
+    unmount = re.search(rf"EXT4-fs \({old}\): unmounting filesystem ([a-f0-9-]{{36}})\.", tail)
+    require(unmount is not None, why)
+    uuid = unmount[1]
+    current = (UUIDS/uuid).resolve(strict=True).name
+    require(re.fullmatch("sd[a-z]+", current) and current != old, why)
+    after = tail[unmount.end():]
+    replay = f"EXT4-fs ({current}): recovery complete"
+    mount = f"EXT4-fs ({current}): mounted filesystem {uuid} r/w "
+    require(replay in after and mount in after.split(replay, 1)[1] and
+            f"{loop}: detected capacity change from 0 to " in after.split(mount, 1)[1], why)
+    require((BLOCKS/current/"ro").read_text().strip() == "0" and
+            (BLOCKS/loop/"ro").read_text().strip() == "1" and
+            (EXT4/current/"errors_count").is_file() and
+            all(p.read_text().strip() == "0" for p in EXT4.glob("*/errors_count")), why)
+    backing = (BLOCKS/loop/"loop/backing_file").read_text().strip()
+    require(re.fullmatch(r"/mnt/docker-desktop-disk/isocache/entries/docker-wsl-cli\.iso/[a-f0-9]{64}",
+                         backing), why)
+    mounts = [line.split() for line in MOUNTS.read_text().splitlines()
+              if f" - iso9660 /dev/{loop} " in line]
+    require(any(len(m) > 5 and m[4] == "/mnt/wsl/docker-desktop/cli-tools"
+                and "ro" in m[5].split(",") for m in mounts), why)
+    return [old, uuid, current, loop, backing]
+
+
+def reviewed_incident(log):
+    lines = [line for line in log.splitlines() if FAULT.search(line)]
+    if not lines:
+        return None
+    faults = [re.sub(r"^\[\s*\d+\.\d+\] ", "", line) for line in lines]
+    try:
+        identity = docker_recovery(log, faults)
+    except OSError as exc:
+        raise RuntimeError("device evidence unavailable, backup paused for investigation") from exc
+    evidence = [BOOT.read_text().strip(), lines, identity]
+    return hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
+
+
+def check_kernel(log, checkpoint=False):
+    if not FAULT.search(log):
+        return
+    why = "kernel fault detected, backup paused for investigation"
+    receipt = STATE/"reviewed-docker-recovery"
+    require(checkpoint and receipt.is_file() and not receipt.is_symlink() and
+            receipt.stat().st_uid == os.getuid() and not receipt.stat().st_mode & 0o077, why)
+    require(read(receipt) == reviewed_incident(log), why)
+
+
+def review_recovery(action, args):
+    incident = reviewed_incident(run("dmesg").decode(errors="replace"))
+    require(incident, "no recovered Docker fault to review")
+    if action == "review-docker-recovery":
+        require(not args, "no additional arguments expected")
+        print("Recovered Docker disk. Review the kernel log and both stores before resuming.")
+        print(incident)
+        return
+    require(args == [incident], "incident changed or not confirmed")
+    save(STATE/"reviewed-docker-recovery", incident)
+    print("Recorded this boot's reviewed Docker incident. Run a checkpoint to verify recovery.")
+
+
+def healthy(c, heavy, *, checkpoint=False):
     if Path("/proc/pressure/memory").exists():
         pressure = float(Path("/proc/pressure/memory").read_text().split()[1].split("=")[1])
         available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
         require(pressure < 5 and available >= (2048 if heavy else 1024)*1024, "memory pressure, deferred")
-    log = run("dmesg").decode(errors="replace")
-    require(not re.search(r"segfault|invalid opcode|general protection|ext4-fs error|I/O error|"
-                          r"oom.kill|out of memory|hardware error|machine check|memory failure|Oops:|BUG:",
-                          log, re.I), "kernel fault detected, backup paused for investigation")
+    check_kernel(run("dmesg").decode(errors="replace"), checkpoint)
     boot_time = int(time.time()-float(Path("/proc/uptime").read_text().split()[0]))
     dumps = Path(c["windows"])/"AppData/Local/Temp/wsl-crashes"
     require(not any(p.stat().st_mtime > boot_time for p in dumps.glob("*.dmp")), "new WSL crash dump")
@@ -470,7 +552,7 @@ def complete(c, pending, state, temp):
 def publish(c, state, temp, kind, remote, reason, transitions=()):
     heavy = kind not in ("work", "merge", "before-merge")
     full = kind in ("full", "before-deploy", "after-deploy")
-    healthy(c, heavy)
+    healthy(c, heavy, checkpoint=True)
     item = {"kind": kind, "at": int(time.time()), "reason": reason}
     if kind != "data":
         source(c, temp, remote, transitions)
@@ -493,7 +575,7 @@ def publish(c, state, temp, kind, remote, reason, transitions=()):
         require(deployment(c) == marker, "deployment changed during capture")
         if full:
             item["deployment"] = marker
-    healthy(c, False)
+    healthy(c, False, checkpoint=True)
     save(temp/"manifest.json", signature(temp))
     item["manifest"] = sha(temp/"manifest.json")
     result = restic(c, 0, "backup", "--json", "--host", "platform-core", "--tag", kind,
@@ -745,7 +827,7 @@ def status(c, state, result):
 def tick(c, state, action):
     now = int(time.time())
     boot = BOOT.read_text().strip()
-    healthy(c, False)
+    healthy(c, False, checkpoint=True)
     scratch = STATE/"scratch"
     scratch.mkdir(exist_ok=True, mode=0o700)
     # TemporaryDirectory owns this run's outputs. An interrupted export can
@@ -931,7 +1013,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["install", "before-merge", "tick", "work", "full", "data", "before-deploy",
-                                        "after-deploy", "merge", "notify"])
+                                        "after-deploy", "merge", "notify", "review-docker-recovery",
+                                        "resume-docker-recovery"])
     parser.add_argument("args", nargs="*")
     args = parser.parse_args()
     if args.action == "install":
@@ -951,6 +1034,9 @@ def main():
         require(not key.is_symlink() and not (key.stat().st_mode & 0o077) and
                 key.stat().st_uid == os.getuid(), "insecure archive key")
         state = read(STATE/"status.json") if (STATE/"status.json").exists() else dict(history={}, times={})
+        if args.action in ("review-docker-recovery", "resume-docker-recovery"):
+            review_recovery(args.action, args.args)
+            return
         previous = state.get("last_verified_deployment")
         try:
             tick(c, state, args.action)

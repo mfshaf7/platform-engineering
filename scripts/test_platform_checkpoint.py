@@ -211,6 +211,105 @@ class Checkpoint(unittest.TestCase):
             restore(dest,"main",out)
 
 
+
+class CheckpointRecovery(unittest.TestCase):
+    """Only recognize an independently reviewed, fully recovered Docker disk."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        root = Path(work.name)
+        for k in ("STATE", "BLOCKS", "EXT4", "UUIDS", "BOOT", "MOUNTS"):
+            ctx = patch.object(b, k, root/k)
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.addCleanup(os.umask, os.umask(0o077))
+        b.BOOT.write_text('this boot')
+        b.MOUNTS.write_text('1 2 7:3 / /mnt/wsl/docker-desktop/cli-tools ro - iso9660 /dev/loop3 ro')
+        b.STATE.mkdir()
+        b.UUIDS.mkdir()
+        self.uuid = '22340000-1111-2222-3333-444444444444'
+        for path, value in {
+            b.BLOCKS/'sdj/ro': '0', b.BLOCKS/'loop3/ro': '1',
+            b.BLOCKS/'loop3/loop/backing_file':
+            '/mnt/docker-desktop-disk/isocache/entries/docker-wsl-cli.iso/' + '2'*64,
+            b.EXT4/'sdj/errors_count': '0', b.EXT4/'sda/errors_count': '0'
+        }.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
+        (b.UUIDS/self.uuid).symlink_to(b.BLOCKS/'sdj')
+        self.log = f"""[1.000] device offline error, dev sdh, sector 0 op 0x1:(WRITE) flags 0
+[1.001] Aborting journal on device sdh-8.
+[1.002] Buffer I/O error on dev sdh, logical block 8, lost sync page write
+[1.003] JBD2: I/O error when updating journal superblock for sdh-8.
+[1.004] I/O error, dev loop3, sector 5 op 0x0:(READ) flags 0
+[6.717] EXT4-fs (sdh): unmounting filesystem {self.uuid}.
+[6.818] EXT4-fs (sdj): recovery complete
+[6.889] EXT4-fs (sdj): mounted filesystem {self.uuid} r/w with ordered data mode
+[6.890] loop3: detected capacity change from 0 to 23
+"""
+        self.receipt = b.STATE/'reviewed-docker-recovery'
+
+    def confirm(self):
+        with patch.object(b, 'run', return_value=self.log.encode()):
+            b.review_recovery('resume-docker-recovery', [b.reviewed_incident(self.log)])
+
+    def test_exact_acknowledgement_and_only_for_checkpoints(self):
+        b.check_kernel("healthy")
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            b.check_kernel(self.log, checkpoint=True)
+        with patch.object(b, "run", return_value=self.log.encode()):
+            with self.assertRaisesRegex(RuntimeError, "incident changed"):
+                b.review_recovery('resume-docker-recovery', ['stale'])
+        self.assertFalse(self.receipt.exists())
+        self.confirm()
+        b.check_kernel(self.log + "unrelated information", checkpoint=True)
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            b.check_kernel(self.log)
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            b.check_kernel(self.log.replace('[1.001]', '[1.111]'), checkpoint=True)
+        b.BOOT.write_text('another boot')
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            b.check_kernel(self.log, checkpoint=True)
+
+    def test_unrelated_fault_before_or_after_recovery_blocks_capture(self):
+        self.confirm()
+        for error in ('segfault', 'I/O error, dev sda', 'general protection fault',
+                      'EXT4-fs error', 'Out of memory', 'hardware error', 'BUG: new'):
+            with self.subTest(error=error):
+                for raw in (self.log + error, error + '\n' + self.log):
+                    with self.assertRaisesRegex(RuntimeError, 'paused'):
+                        b.check_kernel(raw, checkpoint=True)
+        with patch.object(b,'run',return_value=(self.log+'segfault').encode()), \
+                patch.object(b,'restic') as write, self.assertRaisesRegex(RuntimeError,'paused'):
+            b.tick({}, {}, 'tick')
+        write.assert_not_called()
+
+    def test_requires_complete_evidence_and_current_healthy_devices(self):
+        self.confirm()
+        for wrong in (self.log.replace('r/w ', 'r/o '), self.log.replace('recovery complete', 'waiting'),
+                      self.log.replace('loop3: detected', 'loop4: detected'),
+                      self.log.replace('sdh): unmounting', 'sdz): unmounting'),
+                      self.log.replace('mounted filesystem '+self.uuid+' r/w', 'mounted filesystem other r/w')):
+            with self.assertRaisesRegex(RuntimeError, 'paused'):
+                b.check_kernel(wrong, checkpoint=True)
+        for path, bad in ((b.BLOCKS/'loop3/ro', '0'), (b.BLOCKS/'sdj/ro','1'),
+                          (b.BLOCKS/'loop3/loop/backing_file','/other/cli.iso'),
+                          (b.EXT4/'sda/errors_count','1'), (b.EXT4/'sdj/errors_count','1')):
+            with self.subTest(path=path):
+                previous = path.read_text()
+                path.write_text(bad)
+                with self.assertRaisesRegex(RuntimeError, 'paused'):
+                    b.check_kernel(self.log, checkpoint=True)
+                path.write_text(previous)
+        with patch.object(b, 'MOUNTS', b.STATE/'absent'):
+            with self.assertRaisesRegex(RuntimeError, 'device evidence unavailable'):
+                b.check_kernel(self.log, checkpoint=True)
+        (b.BLOCKS/'sdh').mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'paused'):
+            b.check_kernel(self.log, checkpoint=True)
+
+
 class VolumeExport(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

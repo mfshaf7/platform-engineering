@@ -20,7 +20,7 @@ import time
 HOME = Path.home()
 STATE = HOME / ".local/state/platform-core-recovery/automatic"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
-WSL = "/mnt/c/Windows/System32/wsl.exe"
+CLIENT = Path("/usr/local/lib/platform-engineering/runtime-integrity/local_recovery.py")
 MIB = 1 << 20
 DIGEST = re.compile(r"[0-9a-f]{40}")
 IGNORED = {".git", "node_modules", "logs", "vault-token", "management-token",
@@ -241,7 +241,6 @@ exec "$@" -U "${POSTGRES_USER:-postgres}"''', "backup"]
 
 
 VOLUME_ROOT = "/var/lib/rancher/k3s/storage"
-VOLUME_EXCLUDES = ("model-management/logins", ".minio.sys/tmp", ".minio.sys/multipart")
 
 
 def volume_plan(c, pods, pvs):
@@ -266,6 +265,27 @@ def volume_plan(c, pods, pvs):
         plan[Path(paths[0]).name] = dict(namespace=ns, claim=claim, file=ns+"--"+claim+".tgz")
     require(len({v["file"] for v in plan.values()}) == len(plan), "duplicate volume filename")
     return plan
+
+
+def enroll_volumes(c):
+    """Explicit administration only. Never called by a timer or export."""
+    scripts = Path(__file__).resolve().parent
+    installer = scripts/"install_local_recovery.py"
+    policy = scripts.parent/"products/governance-operations-console/runtime-integrity-policy.json"
+    require(installer.is_file() and policy.is_file(), "enroll from the reviewed Platform checkout")
+    require(read(policy)["distribution"] == c["distro"], "wrong backup distribution")
+    pods = json.loads(run("kubectl", "get", "pods", "-A", "-o", "json"))["items"]
+    pvs = json.loads(run("kubectl", "get", "pv", "-o", "json"))["items"]
+    plan = volume_plan(c, pods, pvs)
+    require(plan, "no enrolled volumes")
+    digests = [sha(src) for src in (scripts/CLIENT.name, scripts/"runtime_artifact_integrity.py", policy)]
+    require(digests == [sha(CLIENT.parent/name) for name in
+                        (CLIENT.name, "runtime_artifact_integrity.py", "policy.json")],
+            "install the reviewed recovery service first")
+    run("/mnt/c/Windows/System32/wsl.exe", "-d", c["distro"], "-u", "root", "--exec",
+        "/usr/bin/python3", "-IB", installer, str(os.getuid()), *digests, "--enroll",
+        stdin=json.dumps(list(plan)).encode())
+    print(f"Enrolled {len(plan)} bound volumes for local backup")
 
 
 def split_volumes(stream, plan, dest):
@@ -306,14 +326,15 @@ def split_volumes(stream, plan, dest):
 def export_volumes(c, plan, dest):
     if not plan:
         return
-    # Only the existing read-only tar command runs as root. Stage compressed bytes
-    # in a private temporary file so no archive or stdout is buffered in memory.
+    # The system service independently holds the exact binding list. Never
+    # supply a path to root. Keep the compressed stream in private scratch.
+    info = CLIENT.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            "unsafe local recovery client")
+    request = hashlib.sha256(json.dumps(list(plan)).encode()).hexdigest()
     with tempfile.TemporaryFile(dir=dest) as stream:
-        run(WSL, "-d", c["distro"], "-u", "root", "--exec", "/usr/bin/tar",
-            "-C", VOLUME_ROOT, "--format=gnu", "--one-file-system", "--anchored",
-            "--wildcards-match-slash", "--exclude=*/*.lock", "--no-wildcards-match-slash",
-            *("--exclude=*/"+name for name in VOLUME_EXCLUDES),
-            "-czf", "-", "--", *plan, out=stream, timeout=180*len(plan))
+        run("/usr/bin/python3", "-IB", CLIENT, "--export", request,
+            out=stream, timeout=180*len(plan))
         stream.seek(0)
         split_volumes(stream, plan, dest)
 
@@ -1012,7 +1033,7 @@ def notify_storage(previous, state):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["install", "before-merge", "tick", "work", "full", "data", "before-deploy",
+    parser.add_argument("action", choices=["install", "enroll-volumes", "before-merge", "tick", "work", "full", "data", "before-deploy",
                                         "after-deploy", "merge", "notify", "review-docker-recovery",
                                         "resume-docker-recovery"])
     parser.add_argument("args", nargs="*")
@@ -1030,6 +1051,9 @@ def main():
     with (STATE/"lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         c = read(STATE/"config.json")
+        if args.action == "enroll-volumes":
+            enroll_volumes(c)
+            return
         key = Path(c["key"])
         require(not key.is_symlink() and not (key.stat().st_mode & 0o077) and
                 key.stat().st_uid == os.getuid(), "insecure archive key")

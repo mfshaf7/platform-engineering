@@ -192,6 +192,10 @@ from the approved Platform main checkout. Keep the existing recovery journal.
 
 ```bash
 make governance-console-complete-runtime ACTION=install-integrity
+systemctl is-active platform-recovery.socket
+# On hosts with enrolled local volumes, while the backup writer is idle
+python3 -I scripts/platform_checkpoint.py enroll-volumes
+python3 -I scripts/platform_checkpoint.py install
 bash scripts/install_dev_storage.sh
 cmp scripts/runtime_artifact_integrity.py /usr/local/lib/platform-engineering/runtime-integrity/runtime_artifact_integrity.py
 cmp scripts/runtime_artifact_integrity.py "$HOME/.local/state/platform-maintenance/storage/runtime_artifact_integrity.py"
@@ -204,10 +208,10 @@ Installation uses the existing Windows/WSL administration path. The Console,
 OOS and models receive no containerd socket, root arguments or credentials.
 
 The timer keeps `PrivateTmp=yes` and `NoNewPrivileges=yes`. On this host
-that can hide the root owner of the installation directory, helper and
+that can hide the root owner of the installation directory, client, helper and
 policy. An unmapped user ID alone proves nothing about ownership. In that
 single-user namespace the existing user manager runs a bounded, unprivileged
-`/usr/bin/stat` on those three fixed paths. Require root ownership and match
+`/usr/bin/stat` on those four fixed paths. Require root ownership and match
 each device, inode and mode to the local view. Reject links, unsafe permissions
 and unverified bytes. If the manager is unavailable, inspect the user session.
 If ownership differs, inspect the installation before considering a reinstall.
@@ -230,7 +234,14 @@ isolated unit with a scratch journal. Expect one check while unready and a
 return to healthy on the next ready observation. Check that user-owned copies
 are rejected before launch. An ordinary healthy timer run skips this branch.
 
-The initial inspection and final confirmation each open a WSL connection.
+The initial inspection and final confirmation use a local Linux socket.
+Systemd accepts only the enrolled operator on `/run/platform-recovery.sock`.
+A worker starts for one request and exits when finished. It checks the peer
+and accepts only the fixed image operations and a separately enrolled
+[backup export](../../../docs/runbooks/automatic-checkpoints.md#volume-capture-on-linux).
+The ordinary operator account is trusted. Do not grant this identity to a
+tenant or mount the socket in a workload. An absent socket never triggers
+installation or a fallback to Windows.
 The installed helper checks its location, file ownership and policy. It then
 reports the action, boot and code and policy digests, and waits for permission
 before touching state or images. The supervisor compares these against reviewed
@@ -245,12 +256,12 @@ flowchart TD
     J -->|Unsafe or unknown| G
     K -->|Yes| L
     K -->|No or unavailable| G
-    L -->|Match| B[Open WSL connection]
+    L -->|Match| B[Open local recovery socket]
     L -->|Mismatch| G
     B --> C{Ready for this action and boot?}
     C -->|Verified| D[Send one fixed acknowledgement]
-    C -->|Connection lost before permission| E{First connection for check or confirm?}
-    E -->|Yes| F[Wait 2 to 30 seconds and recheck installation]
+    C -->|Connection lost before permission| E{Check or confirm with retries left?}
+    E -->|Yes| F[Wait and recheck installation]
     F --> A
     E -->|No| G[Stop and retain evidence]
     C -->|Rejected or inconsistent| G
@@ -259,15 +270,18 @@ flowchart TD
     H -->|Verified result| I[Apply existing image and consumer checks]
 ```
 
-When the kernel has no free blocks at order seven or above, the supervisor
-can ask its own service for at most 128 MiB of file cache, capped at half the
-estimated clean file cache. It skips unavailable or undelegated controls.
-That observation only guides the delay. Connection and verification results
-decide whether startup may proceed. No global cache drop or compaction is needed
-by this procedure. Never replay a repair or a request with an uncertain result.
+A connection failure before permission can wait 2, 10, 30 and 60 seconds
+inside the same startup step. Inspect the service journal for each delay.
+Recheck the boot, installation and policy before release. Never retry a
+repair, a rejected handshake or a request with an uncertain result. After
+exhaustion, check `systemctl status platform-recovery.socket` and
+`journalctl -b -u 'platform-recovery@*.service'` before inspecting the
+installed files. Retain the operator hold and existing recovery evidence.
+A confirmed healthy record keeps the last incident in `previous_incident`.
+Read top-level status and confirmation time for the current result. Retain
+prior receipts unchanged. A new owner fault remains separate from image health.
 
-For a failed connection, check WSL responsiveness and memory pressure. For a
-missing or different helper, check the approved revision and both installed
+For a missing or different helper, check the approved revision and both installed
 copies. For a rejected or lost result, use the inspection procedure below and
 compare the retained journal with the root evidence before resuming. A failed
 confirmation cannot establish health. For rollback, restore a previously
@@ -1767,7 +1781,7 @@ flowchart TD
     G -->|Wait up to 5 minutes| G
     G -->|Deadline| R[Attempt failed. Retry under service limits]
     R --> S
-    G -->|Ready| Y[Connect and authorize inspection]
+    G -->|Ready| Y[Connect locally and authorize inspection]
     Y --> I[Verify immutable runtime images]
     I -->|Pass or verified recovery| P[Prepare model and workflow runtime]
     I -->|Unresolved| X[Retain evidence and apply recovery policy]
@@ -1779,7 +1793,7 @@ flowchart TD
     M --> U[Delivery, OpenProject and workers]
     U --> L[Renew credentials and check owner bindings]
     L --> J[Start both backend connections and refresh frontend]
-    J --> Z[Connect and confirm image and consumer recovery]
+    J --> Z[Confirm image and consumer recovery locally]
     Z -->|Verified| Q[Verify live owners and publish core receipt]
     Z -->|Unresolved| X
     Q --> N[Scheduled renewal and provider health checks]

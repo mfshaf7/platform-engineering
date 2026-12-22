@@ -7,6 +7,9 @@ shared_paths:
       - bootstrap_vault.sh
       - dispatch_github_workflow_from_k3s_secret.sh
       - platform_checkpoint.py
+      - local_recovery.py
+      - install_local_recovery.py
+      - test_local_recovery.py
       - dev_storage.py
       - dev_storage_images.py
       - install_dev_storage.sh

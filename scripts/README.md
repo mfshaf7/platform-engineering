@@ -1,5 +1,9 @@
 # Shared Platform Scripts
 
+`install_local_recovery.py` commissions the operator socket for the
+[image checker and backup exporter](../docs/decisions/adr/ADR-033-local-recovery-socket.md).
+`local_recovery.py` handles one request per connection.
+
 `runtime_artifact_integrity.py` is the finite root-installed local image checker
 and exact-artifact cache refresher. Admission and consumer workflow are owned by
 the calling product lifecycle; this shared helper never accepts caller paths,

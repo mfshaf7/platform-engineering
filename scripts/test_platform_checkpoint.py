@@ -6,9 +6,10 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import platform_checkpoint as b
+import local_recovery as local
 from restore_checkpoint_source import restore
 
 
@@ -317,6 +318,12 @@ class VolumeExport(unittest.TestCase):
         self.root = Path(temp.name)
         self.storage = self.root/"store"
         self.storage.mkdir()
+        self.enterContext(patch.object(local, 'STORAGE', self.storage))
+        # The build host need not have the root installation or any substitute
+        # system binary with the same owner and mode. Exercise the real guards.
+        self.client = Mock(spec=Path)
+        self.client.lstat.return_value = os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        self.enterContext(patch.object(b, "CLIENT", self.client))
         self.enterContext(patch.object(b, "VOLUME_ROOT", str(self.storage)))
         self.c = dict(distro="Test", db={}, volumes=[])
         self.pvs = []
@@ -330,6 +337,14 @@ class VolumeExport(unittest.TestCase):
             self.pvs.append(dict(status=dict(phase="Bound"), spec=dict(
                 claimRef=dict(namespace=ns, name=claim), local=dict(path=str(volume)))))
         self.plan = b.volume_plan(self.c, [], self.pvs)
+
+    def test_unsafe_client_cannot_export(self):
+        for uid, mode in ((1000, 0o100644), (0, 0o100664), (0, 0o100646), (0, 0o120777), (0, 0o040755)):
+            with self.subTest(uid=uid, mode=mode), patch.object(b, "run") as run:
+                self.client.lstat.return_value = os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+                with self.assertRaisesRegex(RuntimeError, "unsafe local recovery client"):
+                    b.export_volumes(self.c, self.plan, self.root)
+                run.assert_not_called()
 
     def test_nine_exports_one_call_and_independent_restores(self):
         def contents(path):
@@ -354,11 +369,10 @@ class VolumeExport(unittest.TestCase):
         real_run = b.run
 
         def local_run(*cmd, **kw):
-            if cmd[0] == b.WSL:
+            if cmd[0] == "/usr/bin/python3":
                 calls.append(cmd)
-                self.assertEqual(cmd[:7], (b.WSL, "-d", "Test", "-u", "root", "--exec", "/usr/bin/tar"))
-                self.assertEqual(cmd[cmd.index("--")+1:], tuple(self.plan))
-                cmd = cmd[6:]  # Run the same tar as the test user.
+                self.assertEqual(cmd[:4], ("/usr/bin/python3", "-IB", b.CLIENT, "--export"))
+                cmd = local.volume_command(list(self.plan), cmd[4])
             return real_run(*cmd, **kw)
 
         with patch.object(b, "run", local_run):
@@ -414,10 +428,12 @@ class VolumeExport(unittest.TestCase):
                   batch(roots+[roots[-1]]), batch(roots+["other"]), batch(roots+[roots[-1]+"/link"]),
                   batch(roots+[roots[-1]+"/../outside"]), b.gzip.compress(b.gzip.decompress(valid)[:512*9])]
         for data in inputs:
+            exports = []
             def simulate(*cmd, **options):
                 if cmd[0] == "kubectl":
                     return json.dumps(dict(items=self.pvs if cmd[2] == "pv" else [])).encode()
-                if cmd[0] == b.WSL:
+                if cmd[0] == "/usr/bin/python3":
+                    exports.append(cmd)
                     if data is None:
                         raise RuntimeError("transfer interrupted")
                     options["out"].write(data)
@@ -436,6 +452,7 @@ class VolumeExport(unittest.TestCase):
             ):
                 with self.assertRaises((RuntimeError, EOFError, OSError, tarfile.TarError)):
                     b.publish(self.c, state, Path(stage), "data", {}, "test")
+                self.assertEqual(len(exports), 1)
                 restic.assert_not_called()
                 self.assertEqual(state, {"deployment": "last-verified"})
                 self.assertFalse((Path(stage)/"data/inventory.json").exists())

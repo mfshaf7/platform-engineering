@@ -88,6 +88,7 @@ class TaskRoutingTests(unittest.TestCase):
             self.assertEqual(selected["task"], child)
             self.assertEqual(selected["route"]["primary"], {"model_id": self.ids["cloud"], "effort": "high"})
             projection = self.manager.describe_backends()["routing"]
+            self.assertEqual(projection["unassigned_behavior"], "block")
             self.assertEqual(projection["configuration_revision"], selected["revision"])
             self.assertEqual(projection["configuration_digest"], selected["configuration_digest"])
             self.assertEqual(projection["tasks"][child], {"parent_task": parent, "source_task": parent})
@@ -500,6 +501,47 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertTrue(readiness["ready"])
         self.assertTrue(readiness["model_management"]["ready"])
         self.assertEqual(readiness["ready_profile_ids"], [])
+        self.assertTrue(all(not backend.calls for backend in self.backends.values()))
+
+    def test_unassigned_route_is_recorded_and_never_redirects_on_replay(self):
+        self.assertFalse(self.runtime.adapters)
+        self.assertNotIn("upstream_provider", self.runtime.provider_custody())
+        first = self.runtime.invoke(self.request)
+        self.assertEqual(first[0], 503)
+        self.assertEqual(first[1]["reasons"], ["model-not-configured"])
+        self.assertEqual(first[1]["effective_selection"]["attempts"], [])
+        event = self.runtime.latest_audit_event()["latest"]
+        for key in ("upstream_provider", "provider_route", "upstream_model", "provider_runtime_version"):
+            self.assertIsNone(event[key])
+        self.assertNotIn("upstream_model", event["selected_binding"])
+        self.save(self.route())
+        self.assertEqual(tuple(self.runtime.invoke(self.request)), first)
+        self.assertTrue(all(not backend.calls for backend in self.backends.values()))
+        self.request["caller_identity"]["decision_or_correlation_id"] = "invocation:2"
+        self.assertEqual(self.runtime.invoke(self.request)[0], 200)
+        self.assertEqual(self.runtime.latest_audit_event()["latest"]["provider_route"], "cloud")
+
+    def test_restoring_a_null_override_does_not_inherit_or_revive_a_profile_model(self):
+        task = "intake-classifier-v1/intake_classification"
+        self.command("routing.save", {"default": self.route(), "overrides": {task: None}})
+        revision = self.configuration.snapshot()["revision"]
+        self.save(self.route())
+        self.assertTrue(self.runtime.readiness()["profiles"]["intake-classifier-v1"]["ready"])
+        self.command("routing.rollback", {"revision": revision})
+        states = self.runtime.readiness()["profiles"]
+        self.assertEqual(states["intake-classifier-v1"]["failure"], "model-not-configured")
+        self.assertTrue(states["agent-console-assistant-v1"]["ready"])
+        self.assertEqual(self.runtime.invoke(self.request)[1]["reasons"], ["model-not-configured"])
+        self.assertTrue(all(not backend.calls for backend in self.backends.values()))
+
+    def test_first_install_and_unreadable_settings_do_not_select_a_model(self):
+        self.command("routing.rollback", {"revision": 0})
+        self.assertTrue(self.runtime.readiness()["ready"])
+        self.assertEqual(self.runtime.readiness()["ready_profile_ids"], [])
+        self.assertEqual(self.runtime.invoke(self.request)[1]["reasons"], ["model-not-configured"])
+        self.configuration.path.write_text("incomplete")
+        self.assertFalse(self.runtime.readiness()["ready"])
+        self.assertEqual(self.runtime.invoke(self.request)[1]["reasons"], ["configuration-unavailable"])
         self.assertTrue(all(not backend.calls for backend in self.backends.values()))
 
     def test_policy_and_context_denial_never_reach_a_provider(self):

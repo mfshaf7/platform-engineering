@@ -43,7 +43,7 @@ Runtime rendering preserves the intake compatibility evidence at
 and the complete resolved registry at `model-profile-selections.json`. These
 files are local dev-integration receipts, not stage or production evidence.
 
-The current dev-integration instance calls host Ollama with `qwen3:8b`; the
+The separate standalone test calls host Ollama with `qwen3:8b`; the
 future paid OpenAI binding remains inactive and unproven.
 
 The Epic 1313 complete-runtime candidate may additionally commission the
@@ -61,7 +61,13 @@ Console consumption remains separately gated by ART #996.
 
 ## Operator Actions
 
-Use the shared platform runner after the workspace registry marks this profile
+For a managed Console, choose a registered model in **Models & routing**.
+Leaving a task unassigned stops it before any provider receives input. Check
+provider health separately. An empty saved selection cannot restore a pinned
+provider. Standalone smoke refuses to send its prompts to managed models.
+
+For the standalone test use a separate namespace. Use the shared platform
+runner after the workspace registry marks this profile
 `active`:
 
 ```bash

@@ -752,6 +752,12 @@ recreating a reference while its connection is being retired.
 `ACTION=status` requires a current authenticated model registry, not a previous
 completed model request. It reports API availability and verified registrations;
 actual invocation and selection receipts are the separate operating proof.
+The installed check requires both built-in connection definitions and accepts
+optional admitted API connections. No sign-in is required to bring up the core.
+Check `registered_routing_confirmed` for the current revision after upgrading.
+A missing confirmation leaves empty choices unverified. Deploy the compatible
+service reader with the new gateway and Console as one reviewed release.
+Authorization and actual provider availability remain separate checks.
 Model verification bounds inventory/version metadata separately from model
 output. A larger installed inventory does not consume the small verification
 response budget; metadata still fails closed above the 1 MB catalogue bound.
@@ -760,8 +766,11 @@ repair; do not replace the running module or edit a retained registration result
 `rollback`/`cleanup` first stop renewal, disable both management bindings, revoke
 the account lease and remove its projections and added egress. Configuration,
 invocation history and the Vault account are retained. Reactivation reuses that
-owner state. Source rollback restores the preceding reviewed composition; do not
-delete owner records to repair a runtime failure.
+owner state. Removal sets the gateway to disabled so it cannot resume the
+standalone test provider. Restore the preceding reviewed composition as a
+unit for source rollback. Before rolling back to a version with implicit
+routing, inspect all unassigned choices and keep inference disabled if they
+would select an unintended provider. Preserve all owner records.
 
 After merge, persistent services use the workspace main checkout when its
 clean committed tree matches the reviewed worktree and `origin/main`. This

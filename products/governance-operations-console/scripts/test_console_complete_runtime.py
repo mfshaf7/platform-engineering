@@ -311,7 +311,8 @@ class CompleteRuntimeTests(unittest.TestCase):
     def test_model_management_status_uses_authenticated_console_read_and_no_previous_request(self):
         policy = runtime.validate_policy()
         config = {"backends": {}, "models": {}, "default": None, "overrides": {}}
-        value = {"schema_version": 1, "backends": [{"backend_id": "local-ollama"}, {"backend_id": "managed-codex"}],
+        value = {"schema_version": 1, "backends": [{"backend_id": "local-ollama", "provider": "ollama"},
+                                                  {"backend_id": "managed-codex", "provider": "codex-app-server"}],
                  "configuration": {"revision": 0, "current_revision": 0, "digest": runtime.provider.canonical_digest(config), "configuration": config}}
         with patch.object(runtime, "urlopen", return_value=io.BytesIO(json.dumps(value).encode())) as read:
             result = runtime.require_model_management_runtime(policy)
@@ -321,6 +322,19 @@ class CompleteRuntimeTests(unittest.TestCase):
         request = read.call_args.args[0]
         self.assertEqual(request.get_header("Origin"), "http://127.0.0.1:3317")
         self.assertEqual(request.get_method(), "GET")
+        self.assertFalse(result["registered_routing_confirmed"])
+        value["routing"] = {"configuration_revision": 0, "configuration_digest": value["configuration"]["digest"],
+                            "unassigned_behavior": "block"}
+        standard = value["backends"]
+        optional = [{"backend_id": f"api-{index:032x}", "provider": provider, "experimental": True}
+                    for index, provider in enumerate(("claude-api", "deepseek-api", "glm-api"))]
+        value["backends"] = standard + optional
+        with patch.object(runtime, "urlopen", return_value=io.BytesIO(json.dumps(value).encode())):
+            self.assertTrue(runtime.require_model_management_runtime(policy)["registered_routing_confirmed"])
+        for bad in (standard[:1], standard + standard, standard + [dict(optional[0], provider="unreviewed")],
+                    standard + [dict(optional[0], experimental=False)], standard + [dict(optional[0], backend_id="unknown")]):
+            with patch.object(runtime, "urlopen", return_value=io.BytesIO(json.dumps(dict(value, backends=bad)).encode())):
+                with self.assertRaises(runtime.RuntimeError): runtime.require_model_management_runtime(policy)
         value["configuration"]["digest"] = "sha256:" + "0" * 64
         with patch.object(runtime, "urlopen", return_value=io.BytesIO(json.dumps(value).encode())):
             with self.assertRaises(runtime.RuntimeError): runtime.require_model_management_runtime(policy)

@@ -227,6 +227,7 @@ runtime: $(is_active_profile && printf 'active-local-k3s' || printf 'build-admit
 launchable: $(is_active_profile && printf 'true' || printf 'false')
 gateway service: ${GATEWAY_SERVICE}
 gateway local port: ${ACCESS_LOCAL_PORT}
+standalone test settings (for Console model choices, see Models & routing)
 model profile: ${MODEL_PROFILE_ID}
 model profile status: ${MODEL_PROFILE_STATUS}
 model environment: ${MODEL_ENVIRONMENT}
@@ -479,6 +480,8 @@ spec:
           image: python:3.12-slim
           command: ["python", "/app/gateway_app.py"]
           env:
+            - name: GOVERNED_AI_ROUTING_MODE
+              value: standalone
             - name: GOVERNED_AI_AUDIT_ROOT
               value: /var/lib/governed-ai-gateway
             - name: GOVERNED_AI_PROFILE_SELECTIONS_PATH
@@ -721,6 +724,22 @@ EOF
 }
 
 apply_runtime_manifest() {
+  # The shared runner can also start the standalone test by itself. Never let
+  # a missing Console overlay overwrite a managed or deliberately disabled pod.
+  if [[ -z "${DEVINT_GAI_MODEL_MANAGEMENT_OVERLAY:-}" ]]; then
+    local current
+    current="$(kubectl_cmd -n "${NAMESPACE}" get deployment "${GATEWAY_DEPLOYMENT}" --ignore-not-found -o json)" || return 1
+    if [[ -n "${current}" ]] && ! python3 -c '
+import json, sys
+container = next(c for c in json.load(sys.stdin)["spec"]["template"]["spec"]["containers"] if c["name"] == "gateway")
+env = {entry["name"]: entry.get("value") for entry in container["env"]}
+sys.exit(0 if "GOVERNED_AI_MODEL_MANAGEMENT_POLICY_PATH" not in env and
+         env.get("GOVERNED_AI_ROUTING_MODE", "standalone") == "standalone" else 1)
+' <<<"${current}"; then
+      echo "This gateway belongs to the Console. Use the complete runtime or a separate standalone namespace." >&2
+      return 1
+    fi
+  fi
   # The finite Platform-owned runtime can exceed the client-side annotation
   # limit while remaining within Kubernetes' ConfigMap data limit. Transfer only
   # this ConfigMap's fields to the profile manager; never force other resources.

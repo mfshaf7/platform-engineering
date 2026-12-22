@@ -312,6 +312,7 @@ class ModelConfiguration:
     def routing_projection(self, snapshot):
         config = snapshot["configuration"]
         return {
+            "unassigned_behavior": "block",
             "configuration_revision": snapshot["revision"],
             "configuration_digest": snapshot["digest"],
             "tasks": {
@@ -349,7 +350,7 @@ class ModelConfiguration:
         config = snapshot["configuration"]
         route = self.configured_route(config, task)
         if route is None:
-            return None  # Preserve the existing explicit source-selected binding.
+            return None  # Unassigned. Only an absent override permits inheritance.
         self.validate_route(config, route, task)
         return {"revision": snapshot["revision"], "configuration_digest": snapshot["digest"],
                 "task": task, "route": copy.deepcopy(route), "models": {

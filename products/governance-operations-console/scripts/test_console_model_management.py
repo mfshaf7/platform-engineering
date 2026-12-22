@@ -31,7 +31,8 @@ def manifest():
     return yaml.safe_dump_all([
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "governed-ai-gateway-app"}, "data": {}},
         {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "governed-ai-gateway"}, "spec": {"template": {"spec": {
-            "containers": [{"name": "gateway", "image": "python:legacy", "env": [{"name": "GOVERNED_AI_OLLAMA_BASE_URL", "value": "http://192.0.2.1:11434"}],
+            "containers": [{"name": "gateway", "image": "python:legacy", "env": [{"name": "GOVERNED_AI_ROUTING_MODE", "value": "standalone"},
+                            {"name": "GOVERNED_AI_OLLAMA_BASE_URL", "value": "http://192.0.2.1:11434"}],
                             "volumeMounts": [{"name": "audit", "mountPath": "/var/lib/governed-ai-gateway"}]}],
             "volumes": [{"name": "audit", "persistentVolumeClaim": {"claimName": "retained-owner-state"}}]}}}},
         {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "governed-ai-gateway-provider-egress"},
@@ -96,6 +97,7 @@ class ModelCompositionTests(unittest.TestCase):
         self.assertEqual(spec["volumes"][0]["persistentVolumeClaim"]["claimName"], "retained-owner-state")
         self.assertIn("0o600", spec["initContainers"][0]["command"][-1])
         self.assertFalse(any(item["name"] == "model-owner-secret" for item in main["volumeMounts"]))
+        self.assertEqual([item["value"] for item in main["env"] if item["name"] == "GOVERNED_AI_ROUTING_MODE"], ["managed"])
         owner = json.loads(docs[0]["data"]["model-management-policy.json"])
         self.assertEqual(owner["backends"]["local-ollama"]["endpoint_origin"], "http://192.0.2.1:11434")
 
@@ -192,6 +194,9 @@ class ModelCompositionTests(unittest.TestCase):
         first = json.loads(calls[0][1]["input_value"])["spec"]["template"]["spec"]
         self.assertEqual(first["containers"][0]["volumeMounts"], [{"mountPath": "/run/model-management", "$patch": "delete"}])
         self.assertTrue(any("rollout" in command for command, _ in calls[:4]))
+        gateway = json.loads(calls[2][1]["input_value"])["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"name": "GOVERNED_AI_ROUTING_MODE", "value": "disabled"}, gateway["env"])
+        self.assertIn({"name": "GOVERNED_AI_MODEL_MANAGEMENT_POLICY_PATH", "$patch": "delete"}, gateway["env"])
         network = json.loads(calls[-1][1]["input_value"])
         self.assertEqual([x["ports"][0]["port"] for x in network["spec"]["egress"]], [53, 11434])
 

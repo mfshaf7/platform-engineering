@@ -24,15 +24,10 @@ class TaskRouting:
         snapshot = snapshot or self.configuration.snapshot()
         selection = self.configuration.selection(snapshot, task_id)
         if selection is None:
-            # Once revisioned routing is commissioned, even an unchanged source
-            # binding is frozen. Clearing an override during a lost-response
-            # retry must not dispatch the original invocation a second time.
-            model_id = "source-binding:" + profile["profile_id"]
+            # Record a blocked invocation too. A retry after settings change
+            # must replay this decision, never submit it to the new model.
             selection = {"revision": snapshot["revision"], "configuration_digest": snapshot["digest"],
-                         "task": task_id, "route": {"primary": {"model_id": model_id, "effort": None},
-                         "fallbacks": [], "on_exhausted": "fail-closed"}, "models": {model_id: {
-                             "backend_id": model_id, "model": profile["upstream_model"],
-                             "model_digest": profile["model_digest"], "runtime_version": profile["runtime_version"]}}}
+                         "task": task_id, "route": None, "models": {}}
         if "selected_policy_profile_id" in profile:
             selection["policy_profile_id"] = profile["selected_policy_profile_id"]
         identity = {"caller": request["caller_identity"]["caller_id"],
@@ -51,8 +46,8 @@ class TaskRouting:
                 return complete(None, evidence, [], "provider-completion-unknown")
             attempts = []
             route = selection["route"]
-            candidates = [route["primary"], *route["fallbacks"]]
-            result, failure = None, "no-suitable-fallback"
+            candidates = [] if route is None else [route["primary"], *route["fallbacks"]]
+            result, failure = None, "model-not-configured" if route is None else "no-suitable-fallback"
             for candidate in candidates:
                 model = selection["models"][candidate["model_id"]]
                 attempt = {"backend_id": model["backend_id"], "model": model["model"],
@@ -90,7 +85,7 @@ class TaskRouting:
                     attempt["outcome"] = failure = error.code
                     break
                 finally:
-                    if self.observe and not model["backend_id"].startswith("source-binding:"):
+                    if self.observe:
                         try:
                             self.observe(model, attempt["outcome"], "ai-routing-selection:" + digest({
                                 "selection": selection, "identity": identity})[7:], account_binding)

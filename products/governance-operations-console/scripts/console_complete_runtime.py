@@ -2233,11 +2233,31 @@ def require_model_management_runtime(policy: dict[str, Any]) -> dict[str, Any] |
                 raise ValueError()
             registry = json.loads(raw)
         configuration = registry["configuration"]
-        if (registry["schema_version"] != 1 or set(row["backend_id"] for row in registry["backends"]) != {"local-ollama", "managed-codex"}
+        # Built-in connections must be offered, even on a provider-free install.
+        # Additional connections follow the same admitted presets as provisioning.
+        required = {"local-ollama": "ollama", "managed-codex": "codex-app-server"}
+        seen = set()
+        for row in registry["backends"]:
+            key = row["backend_id"]
+            if key in seen:
+                raise ValueError()
+            seen.add(key)
+            if key in required:
+                if row["provider"] != required[key]:
+                    raise ValueError()
+            elif (not re.fullmatch(r"api-[a-f0-9]{32}", key) or row["provider"] not in model_management.API_PROVIDERS
+                  or row.get("experimental") is not True):
+                raise ValueError()
+        if (registry["schema_version"] != 1 or not required.keys() <= seen
                 or configuration["revision"] != configuration["current_revision"]
                 or configuration["digest"] != provider.canonical_digest(configuration["configuration"])):
             raise ValueError()
-        return {"management_api_current": True, "configuration_revision": configuration["revision"],
+        routing = registry.get("routing") or {}
+        confirmed = (routing.get("unassigned_behavior") == "block" and
+                     routing.get("configuration_revision") == configuration["revision"] and
+                     routing.get("configuration_digest") == configuration["digest"])
+        return {"management_api_current": True, "registered_routing_confirmed": confirmed,
+                "configuration_revision": configuration["revision"],
                 "verified_registration_count": len(configuration["configuration"]["models"]), "provider_health": "not-probed"}
     except (OSError, ValueError, KeyError, TypeError):
         raise RuntimeError("The commissioned Console model-management owner projection is unavailable or invalid.") from None
@@ -2279,7 +2299,7 @@ def status(policy: dict[str, Any], *, action: str = "status") -> Path:
     workflows = workflow_credential_manager(policy).status()
     records = record_binding_status(policy)
     # Purpose/permission and exact model binding remain invocation gates.
-    # An unused legacy provider cannot gate the core management plane.
+    # The management API stays accessible before the first model is assigned.
     realization = ({"readiness": "checked-at-invocation", "health_surface": "model-operations"}
                    if model_management.enabled(policy) else require_source_realization_profile(policy))
     primary_records = require_console_primary_records(policy)

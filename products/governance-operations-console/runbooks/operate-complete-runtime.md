@@ -203,6 +203,33 @@ report. The storage installer keeps its private comparison copy in sync.
 Installation uses the existing Windows/WSL administration path. The Console,
 OOS and models receive no containerd socket, root arguments or credentials.
 
+The timer keeps `PrivateTmp=yes` and `NoNewPrivileges=yes`. On this host
+that can hide the root owner of the installation directory, helper and
+policy. An unmapped user ID alone proves nothing about ownership. In that
+single-user namespace the existing user manager runs a bounded, unprivileged
+`/usr/bin/stat` on those three fixed paths. Require root ownership and match
+each device, inode and mode to the local view. Reject links, unsafe permissions
+and unverified bytes. If the manager is unavailable, inspect the user session.
+If ownership differs, inspect the installation before considering a reinstall.
+Never clear the journal or disable isolation to unblock startup.
+
+To compare both views from the accepted Platform checkout without starting
+the privileged helper, run this read-only check. Both invocations must pass.
+
+```bash
+for private in no yes; do
+  systemd-run --user --quiet --wait --collect --pipe -p "PrivateTmp=$private" \
+    -p NoNewPrivileges=yes /usr/bin/python3 -I -B -c \
+    'import sys; sys.path.insert(0,sys.argv[1]); import console_artifact_recovery as r; r.check_installation(r.identity())' \
+    "$PWD/products/governance-operations-console/scripts" || break
+done
+```
+
+For release verification, also exercise a temporary readiness failure in an
+isolated unit with a scratch journal. Expect one check while unready and a
+return to healthy on the next ready observation. Check that user-owned copies
+are rejected before launch. An ordinary healthy timer run skips this branch.
+
 The initial inspection and final confirmation each open a WSL connection.
 The installed helper checks its location, file ownership and policy. It then
 reports the action, boot and code and policy digests, and waits for permission
@@ -212,7 +239,14 @@ second helper limit. A connection can fail even with free memory.
 
 ```mermaid
 flowchart TD
-    A[Check installed files] --> B[Open WSL connection]
+    A[Check file types and modes] --> J{Root ownership visible?}
+    J -->|Yes| L[Verify reviewed bytes]
+    J -->|Owner hidden in single-user namespace| K{User manager confirms root on same objects?}
+    J -->|Unsafe or unknown| G
+    K -->|Yes| L
+    K -->|No or unavailable| G
+    L -->|Match| B[Open WSL connection]
+    L -->|Mismatch| G
     B --> C{Ready for this action and boot?}
     C -->|Verified| D[Send one fixed acknowledgement]
     C -->|Connection lost before permission| E{First connection for check or confirm?}

@@ -43,6 +43,7 @@ def root_command(arguments):
 # Keep the existing operation budget independent of the short connection deadline.
 CONNECT_SECONDS = 40
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+UID_MAP = Path('/proc/self/uid_map')
 BUDDY = Path('/proc/buddyinfo')
 CGROUPS = Path('/sys/fs/cgroup')
 GROUP = Path('/proc/self/cgroup')
@@ -97,14 +98,41 @@ def identity():
         raise VerificationBlocked('cannot establish the approved source and boot for integrity verification') from None
 
 
+def verify_hidden_owners(entries):
+    # On systemd user units PrivateTmp can imply a single-user namespace.
+    # Unmapped IDs cannot identify root. Ask the existing user manager for
+    # the host view of exactly these three objects, before invoking WSL.
+    uid = os.geteuid()
+    owners = {info.st_uid for info in entries.values()}
+    if (uid == 0 or len(owners) != 1 or uid in owners
+            or UID_MAP.read_text().split() != [str(uid), str(uid), '1']):
+        raise VerificationBlocked('unsafe integrity installation; inspect ownership and permissions')
+    expected = [f'0 {info.st_dev} {info.st_ino} {info.st_mode:x}'.encode('ascii') for info in entries.values()]
+    try:
+        result = subprocess.run(
+            ['/usr/bin/systemd-run', '--user', '--quiet', '--wait', '--collect', '--pipe',
+             '--property=NoNewPrivileges=yes', '--property=RuntimeMaxSec=5s',
+             '/usr/bin/stat', '--format=%u %d %i %f', '--', *map(str, entries)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise VerificationBlocked('host ownership check unavailable; inspect the user service manager') from None
+    if result.stdout.splitlines() != expected:
+        raise VerificationBlocked('unsafe integrity installation; host ownership or file identity differs')
+
+
 def check_installation(expected):
     directory = Path(INSTALL)
     try:
+        entries = {}
         for path in (directory, directory / SOURCE.name, directory / 'policy.json'):
             info = path.lstat()
             kind = stat.S_ISDIR if path == directory else stat.S_ISREG
-            if info.st_uid != 0 or info.st_mode & 0o022 or not kind(info.st_mode):
+            if info.st_mode & 0o022 or not kind(info.st_mode):
                 raise VerificationBlocked('unsafe integrity installation; inspect ownership and permissions')
+            entries[path] = info
+        if any(info.st_uid != 0 for info in entries.values()):
+            verify_hidden_owners(entries)
         if (digest(directory / SOURCE.name) == expected['helper_sha256']
                 and digest(directory / 'policy.json') == expected['policy_sha256']):
             return

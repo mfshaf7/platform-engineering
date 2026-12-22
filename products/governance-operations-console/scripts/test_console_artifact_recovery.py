@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
@@ -255,6 +256,117 @@ class RecoveryTests(unittest.TestCase):
                     recovery.recheck_latched(root, None)
             self.assertFalse((root/'effects').exists())
             self.assertIsNone(recovery.journal(root)['automatic_recheck']['attempted_boot_id'])
+
+    @staticmethod
+    def host_rows(files):
+        return [f'0 {info.st_dev} {info.st_ino} {info.st_mode:x}'
+                for info in (path.stat() for path in files)]
+
+    @staticmethod
+    def host_output(rows):
+        return ('\n'.join(rows) + '\n').encode()
+
+    @contextmanager
+    def isolated_install(self):
+        from types import SimpleNamespace
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            files = [root, root / recovery.SOURCE.name, root / 'policy.json']
+            shutil.copyfile(recovery.SOURCE, files[1])
+            shutil.copyfile(recovery.POLICY, files[2])
+            for path in files[1:]:
+                path.chmod(0o644)
+            native = Path.lstat
+
+            def hidden(path):
+                info = native(path)
+                if path not in files:
+                    return info
+                return SimpleNamespace(st_uid=65534, st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino)
+
+            report = {**self.healthy_report(), **recovery.identity(), 'repaired': []}
+            with patch.object(recovery, 'INSTALL', str(root)), patch.object(Path, 'lstat', hidden), \
+                 patch.object(recovery.os, 'geteuid', return_value=1000), \
+                 patch.object(recovery, 'UID_MAP') as mapping, \
+                 patch.object(recovery.subprocess, 'run') as query, \
+                 patch.object(recovery, 'exchange', return_value=report) as dispatch:
+                mapping.read_text.return_value = '  1000   1000   1\n'
+                query.return_value.stdout = self.host_output(self.host_rows(files))
+                yield files, mapping, query, dispatch
+
+    def test_scheduled_fault_verifies_the_host_objects_before_starting_the_checker(self):
+        namespace = json.loads(recovery.POLICY.read_text())['namespaces'][0]
+
+        def observe(args, **kwargs):
+            if args[:4] == ['k3s', 'kubectl', 'get', 'pods']:
+                status = dict(phase='Running', conditions=[dict(type='Ready', status=ready)])
+                pod = dict(metadata=dict(namespace=namespace), status=status)
+                return subprocess.CompletedProcess(args, 0, json.dumps({'items': [pod]}))
+            if args[0] == 'helm':
+                return subprocess.CompletedProcess(args, 0, '[]')
+            if args[0] == 'systemctl' and 'is-active' in args:
+                return subprocess.CompletedProcess(args, 0)
+            self.fail('Unexpected state change')
+
+        with self.isolated_install() as (files, _, query, dispatch):
+            for ready, state in [('False', 'unresolved-runtime-fault'),
+                                 ('False', 'unresolved-runtime-fault'), ('True', 'healthy')]:
+                self.assertFalse(recovery.maintenance(files[0], observe, 'retained.service'))
+                self.assertEqual(recovery.journal(files[0])['state'], state)
+            query.assert_called_once()
+            dispatch.assert_called_once()
+            self.assertEqual(dispatch.call_args.args[2], 'check')
+            self.assertEqual(query.call_args.args[0][-4:], ['--', *map(str, files)])
+            self.assertIn('--user', query.call_args.args[0])
+            self.assertIn('--property=NoNewPrivileges=yes', query.call_args.args[0])
+            self.assertTrue(query.call_args.kwargs['check'])
+            self.assertLessEqual(query.call_args.kwargs['timeout'], 10)
+
+    def test_hidden_owner_requires_exact_host_identity_for_every_object(self):
+        with self.isolated_install() as (files, _, query, dispatch):
+            good = self.host_rows(files)
+            for i in range(len(good)):
+                for column, wrong in enumerate(('65534', '-1', '0', '81ff')):
+                    fields = good[i].split()
+                    fields[column] = wrong
+                    query.return_value.stdout = self.host_output(good[:i] + [' '.join(fields)] + good[i+1:])
+                    with self.subTest(path=i, column=column), self.assertRaises(recovery.VerificationBlocked):
+                        recovery.helper('repair')
+            for bad in (good[:-1], good + good, good[::-1], []):
+                query.return_value.stdout = self.host_output(bad)
+                with self.assertRaises(recovery.VerificationBlocked):
+                    recovery.helper('confirm')
+            dispatch.assert_not_called()
+
+    def test_unavailable_host_check_blocks_helper_launch(self):
+        with self.isolated_install() as (_, _, query, dispatch):
+            for failure in (OSError(), subprocess.TimeoutExpired('stat', 10), subprocess.CalledProcessError(1, 'stat')):
+                query.side_effect = failure
+                with self.assertRaisesRegex(recovery.VerificationBlocked, 'ownership check unavailable'):
+                    recovery.helper('check')
+            dispatch.assert_not_called()
+
+    def test_hidden_ownership_does_not_bypass_namespace_mode_or_digest_checks(self):
+        with self.isolated_install() as (files, mapping, query, dispatch):
+            mapping.read_text.return_value = '0 0 4294967295'
+            with self.assertRaisesRegex(recovery.VerificationBlocked, 'unsafe integrity'):
+                recovery.helper('check')
+            query.assert_not_called()
+            mapping.read_text.return_value = '1000 1000 1'
+            files[2].write_text('changed')
+            query.return_value.stdout = self.host_output(self.host_rows(files))
+            with self.assertRaisesRegex(recovery.VerificationBlocked, 'install-integrity'):
+                recovery.helper('check')
+            files[2].chmod(0o666)
+            with self.assertRaisesRegex(recovery.VerificationBlocked, 'unsafe integrity'):
+                recovery.helper('check')
+            files[2].unlink()
+            files[2].symlink_to(recovery.POLICY)
+            with self.assertRaisesRegex(recovery.VerificationBlocked, 'unsafe integrity'):
+                recovery.helper('check')
+            query.assert_called_once()
+            dispatch.assert_not_called()
 
     def test_missing_or_stale_install_is_distinct_from_a_connection_failure(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(recovery, 'root_command') as launch:

@@ -630,7 +630,7 @@ model_profiles:
           documentation_ref: https://ollama.com/library/qwen3:8b
           selected_at: '2026-10-09'
           selected_by: operator:workspace-owner
-        status: selected-not-active
+        status: active
         upstream_model: qwen3:8b
     capability_id: agent-console-assistant-v1
     direct_provider_access_allowed: false
@@ -658,7 +658,7 @@ model_profiles:
       repo: security-architecture
     selected_binding_by_environment:
       dev-integration: local-ollama-qwen3-8b
-    status: suspended
+    status: active
     task_contracts:
       allowed:
         assistant_response:

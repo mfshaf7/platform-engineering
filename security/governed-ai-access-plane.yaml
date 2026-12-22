@@ -218,10 +218,10 @@ access_plane:
         binding: local-ollama-qwen3-8b
         reason: source-admitted-agent-console-profile-operating-gated-by-1248
       purpose-071ded080fd2cb9a7b761bb0:
-        activation_allowed: true
+        activation_allowed: false
         environment: dev-integration
         binding: local-ollama-qwen3-8b
-        reason: security-reviewed-lifecycle-decision:platform-model-profile-decision:151baea5bb9e5beadf1b4519
+        reason: lifecycle-suspended:platform-model-profile-decision:611e1012c3319b6e2627bc0c
     compatibility_projection:
       consumer: workspace-governance/intake-assist
     profile_activation_allowed: true

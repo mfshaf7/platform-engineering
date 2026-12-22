@@ -140,6 +140,35 @@ storage. Vault access can expire. Reauthenticate locally if the report
 requests it. A kernel fault or memory pressure pauses backup work. Check
 the host before retrying. Do not clear real error evidence to force a run.
 
+### Resume after a Docker Desktop disk disconnect
+
+Only use this procedure after inspecting a Docker update or restart on
+WSL. Check the kernel log, the affected devices, the Docker engine,
+the workspace filesystem and both encrypted stores. Confirm the workspace
+uses a separate volume. Verify the previous backups by restoring them
+in isolation. Leave the job paused if a device is unhealthy, a write
+is still failing or the cause is uncertain. Do not clear the kernel log.
+
+1. Run `python3 -I "$state/runner.py" review-docker-recovery`.
+   This read-only check prints a reference only for a recognized disconnect
+   with a completed journal recovery and a restored Docker tools image.
+2. After reviewing the evidence, run
+   `python3 -I "$state/runner.py" resume-docker-recovery REFERENCE`
+   with that exact reference. Never feed the first command straight into
+   the second. Neither command creates a backup.
+3. Run `python3 -I "$state/runner.py" full`. Check the two verified
+   snapshot IDs, both status reports and the next scheduled run.
+
+The check binds the timestamped errors and recovered devices to the current
+boot. The old disk must have disappeared and the same filesystem must have
+recovered on its replacement. The tools image must be read-only and all
+mounted ext4 error counts must be zero. A different incident, partial log,
+missing evidence or new fault stops the job. If the evidence no longer
+matches, investigate again. The receipt never authorizes cleanup of
+development builds. To withdraw it, remove only the private runner's
+`reviewed-docker-recovery` file between jobs. The original fault check
+applies again. The timer never grants itself a recovery decision.
+
 ## Verification and retention
 
 A pending snapshot keeps its ID until both restores and manifest comparisons

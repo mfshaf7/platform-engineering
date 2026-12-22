@@ -380,6 +380,42 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertFalse(readiness["ready"])
         self.assertEqual(readiness["ready_profile_ids"], [])
 
+    def test_policy_readiness_follows_each_effective_route_without_claiming_inference(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from model_configuration import ConfigurationError
+
+        resolved = selections()
+        adapter = FakeAdapter({})
+        adapter.verify_binding = Mock(side_effect=ProviderIntegrityError("old direct binding"))
+        runtime = GatewayRuntime(selections=resolved, audit_root=self.audit_root,
+            compatibility_profile_id="intake-classifier-v1",
+            adapters={name: adapter for name in resolved["profiles"]})
+        name = next(k for k, v in runtime.profiles.items() if v["activation_eligible"])
+        token = self.audit_root / "management-token"
+        token.write_text("test-only")
+        config = Mock()
+        config.snapshot.return_value = {"revision": 28}
+        runtime.management = SimpleNamespace(configuration=config, authority={"token_file": str(token)})
+        runtime.profiles["another-preset"] = dict(runtime.profiles[name], capability_id=name)
+        config.selection.return_value = {"route": {"primary": {"model_id": "registered"}}}
+        observed = runtime.readiness()
+        self.assertTrue(observed["profiles"][name]["policy_ready"])
+        self.assertTrue(observed["profiles"]["another-preset"]["policy_ready"])
+        self.assertFalse(any(call.args[1].startswith("another-preset/") for call in config.selection.call_args_list))
+        self.assertFalse(observed["profiles"][name]["ready"])
+        self.assertEqual(observed["profiles"][name]["failure"], "provider-integrity-failed")
+        self.assertEqual(observed["ready_profile_ids"], [])
+        self.assertEqual(adapter.calls, [])
+        config.selection.return_value = None
+        self.assertFalse(runtime.readiness()["profiles"][name]["policy_ready"])
+        adapter.verify_binding.side_effect = None
+        self.assertTrue(runtime.readiness()["profiles"][name]["policy_ready"])
+        config.selection.side_effect = ConfigurationError("invalid-selection", "unsupported effort")
+        self.assertFalse(runtime.readiness()["profiles"][name]["policy_ready"])
+        token.unlink()
+        self.assertFalse(runtime.readiness()["profiles"][name]["policy_ready"])
+
     def test_readiness_observes_actual_provider_and_deduplicates_binding_without_inference(self):
         from unittest.mock import Mock
         resolved = selections()

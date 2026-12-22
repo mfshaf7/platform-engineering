@@ -103,7 +103,7 @@ class ProfileConsoleTests(unittest.TestCase):
             return ''
         if argv[:2]==['k3s','kubectl']:
             source=profiles.native.source_state(self.root)
-            states={key:{'status':value['status'],'activation_eligible':value['status']=='active','ready':value['status']=='active'} for key,value in profiles.native.read_yaml(self.root/profiles.native.REGISTRY)['model_profiles'].items()}
+            states={key:{'status':value['status'],'activation_eligible':value['status']=='active','ready':False,'policy_ready':value['status']=='active' and getattr(self,'routes_valid',True)} for key,value in profiles.native.read_yaml(self.root/profiles.native.REGISTRY)['model_profiles'].items()}
             observed={'ready':True,'selected_binding':{'profile_registry_digest':source['registry_digest'],'access_plane_digest':source['access_plane_digest']},'profiles':states}
             # Keep source/provider data controlled, but execute the real HTTP
             # handler and the controller's actual observation script. A fake
@@ -300,6 +300,45 @@ class ProfileConsoleTests(unittest.TestCase):
         self.provider_online=False
         result=flow.control({'request_id':self.input['request_id'],'action':'approve-merge','expected_operation_digest':result['operation_digest']})
         self.assertEqual('runtime-unverified',result['state']);self.assertTrue(result['source_applied']);self.assertEqual('unverified',result['runtime_state']);self.assertEqual('reconcile',result['next_action'])
+
+        self.assertTrue(result['rollback_available'])
+        operation=flow.store.read(flow.key(self.input['request_id']))
+        self.provider_online=True
+        restored=flow.control({'request_id':self.input['request_id'],'action':'restore','expected_operation_digest':result['operation_digest']})
+        self.assertEqual('awaiting-review',restored['state'])
+        self.assertFalse(Path(operation['checkout']).exists())
+        self.assertFalse(self.run_owner(['git','-C',str(self.root),'branch','--list',operation['branch']]))
+        self.assertFalse(restored['rollback_available'])
+
+    def test_active_profile_needs_a_valid_route_despite_matching_source(self):
+        flow=self.flow()
+        result=flow.control({'request_id':self.input['request_id'],'action':'implement','expected_operation_digest':None})
+        result=flow.control({'request_id':self.input['request_id'],'action':'approve-merge','expected_operation_digest':result['operation_digest']})
+        self.assertEqual('suspended',result['runtime_state'])
+        self.routes_valid=False
+        result=flow.control({'request_id':self.input['request_id'],'action':'restore','expected_operation_digest':result['operation_digest']})
+        result=flow.control({'request_id':self.input['request_id'],'action':'approve-merge','expected_operation_digest':result['operation_digest']})
+        self.assertEqual('runtime-unverified',result['state'])
+        self.assertFalse(result['rollback_available'])
+        self.routes_valid=True
+        result=flow.control({'request_id':self.input['request_id'],'action':'reconcile','expected_operation_digest':result['operation_digest']})
+        self.assertEqual('verified',result['state'])
+        self.assertEqual('active',result['runtime_state'])
+
+    def test_rollback_preserves_changed_checkout_after_missing_confirmation(self):
+        flow=self.flow()
+        self.provider_online=False
+        result=flow.control({'request_id':self.input['request_id'],'action':'implement','expected_operation_digest':None})
+        result=flow.control({'request_id':self.input['request_id'],'action':'approve-merge','expected_operation_digest':result['operation_digest']})
+        self.assertEqual('runtime-unverified',result['state'])
+        self.assertTrue(result['rollback_available'])
+        op=flow.store.read(flow.key(self.input['request_id']))
+        unique=Path(op['checkout'])/'unique.txt'
+        unique.write_text('preserve this change')
+        with self.assertRaisesRegex(profiles.ProfileError,'changed or unique'):
+            flow.control({'request_id':self.input['request_id'],'action':'restore','expected_operation_digest':result['operation_digest']})
+        self.assertEqual('preserve this change',unique.read_text())
+        self.assertFalse(flow.store.read(flow.key(self.input['request_id']))['restore'])
 
     def test_stale_operation_and_source_are_denied_before_source_authoring(self):
         flow=self.flow();result=flow.control({'request_id':self.input['request_id'],'action':'implement','expected_operation_digest':None})

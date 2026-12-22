@@ -149,7 +149,8 @@ class OllamaAdapter:
         # rejects clearly oversized messages before any provider request, rather
         # than relying on Ollama's implicit prompt truncation. It is an estimate,
         # not a claim of tokenizer-exact capacity qualification.
-        prompt_bytes = len((system_prompt + json.dumps(input_payload, ensure_ascii=False)).encode("utf-8"))
+        content = json.dumps(input_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        prompt_bytes = len((system_prompt + content).encode("utf-8"))
         output_reserve = min(self.max_output_tokens, 1024)
         if prompt_bytes > (self.CONTEXT_WINDOW_TOKENS - output_reserve) * 3:
             raise ProviderContextExceeded("The complete request exceeds the local model's bounded context; select a suitable model or a smaller scope.")
@@ -173,7 +174,7 @@ class OllamaAdapter:
                         {"role": "system", "content": system_prompt},
                         {
                             "role": "user",
-                            "content": json.dumps(input_payload, sort_keys=True),
+                            "content": content,
                         },
                     ],
                     "options": {

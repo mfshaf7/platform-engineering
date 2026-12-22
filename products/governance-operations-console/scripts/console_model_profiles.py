@@ -219,7 +219,7 @@ class ProfileOperations:
         fields = ("request_id", "state", "source_applied", "runtime_state", "next_action", "history", "review", "error")
         value = {key: copy.deepcopy(record.get(key)) for key in fields}
         value["operation_digest"] = digest(value)
-        value['rollback_available']=record['source_applied'] and not record['restore'] and record['state']=='verified'
+        value['rollback_available']=record['source_applied'] and not record['restore'] and record['state'] in {'verified','runtime-unverified'}
         return value
 
     def save(self, record, state, next_action, detail):
@@ -522,7 +522,7 @@ class ProfileOperations:
             expected_state=prior
         source=native.source_state(merged)
         binding=observed.get('selected_binding') or {}
-        if binding.get('profile_registry_digest')!=source['registry_digest'] or binding.get('access_plane_digest')!=source['access_plane_digest'] or state.get("status") != expected_state or (expected_state=='active' and (state.get('activation_eligible') is not True or state.get('ready') is not True)):
+        if binding.get('profile_registry_digest')!=source['registry_digest'] or binding.get('access_plane_digest')!=source['access_plane_digest'] or state.get("status") != expected_state or (expected_state=='active' and (state.get('activation_eligible') is not True or state.get('policy_ready') is not True)):
             record["runtime_state"] = "unverified"
             self.save(record, "runtime-unverified", "reconcile", "Running profile evidence does not yet match the merged policy.")
             return
@@ -616,6 +616,11 @@ class ProfileOperations:
         current = native.source_state(self.repo, source_version=receipt["result_source"]["source_version"])
         if current != receipt["result_source"]:
             raise ProfileError("Platform policy changed after this operation. Rollback cannot overwrite it.")
+        # The verified path already retired its unit. An inconclusive readback
+        # still owns its checkout and branch. Preserve changed work and stop
+        # before replacing the only references to the original unit.
+        if record['state'] != 'verified':
+            self.cleanup(record)
         record['original_merge_commit']=record['merge_commit']
         record['restore_base']=current_head
         record.update(restore=True, source_applied=False, runtime_state="not-checked", base=current_head,

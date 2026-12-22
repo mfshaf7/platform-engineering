@@ -98,6 +98,17 @@ class OllamaAdapterTests(unittest.TestCase):
             return valid_opener(request, **kwargs)
         self.assertEqual(adapter(small_opener).classify({"operator_supplied_intake_notes": "small"}).output["confidence"], "medium")
 
+    def test_context_estimate_uses_the_same_utf8_as_the_message(self):
+        packet = {"notes": "用" * 1450, "label": "café"}
+        sent = []
+        def capture(request, **kwargs):
+            if request.full_url.endswith("/api/chat"):
+                sent.append(json.loads(request.data)["messages"][1]["content"])
+            return valid_opener(request, **kwargs)
+        adapter(capture).classify(packet)
+        self.assertEqual(sent, [json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"))])
+        self.assertEqual(json.loads(sent[0]), packet)
+
     def test_real_http_metadata_integrity_without_model_invocation(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading

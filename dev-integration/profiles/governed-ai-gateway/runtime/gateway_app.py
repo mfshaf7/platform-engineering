@@ -236,6 +236,27 @@ class GatewayRuntime:
         evidence["provider_runtime_version"] = evidence.pop("runtime_version")
         return evidence
 
+    def _policy_ready(self, profile_id, direct_ready, snapshot):
+        """Validate task routing without invoking a model or claiming provider health."""
+        profile = self.profiles[profile_id]
+        base_id = profile.get("capability_id", profile_id)
+        base = self.profiles.get(base_id)
+        if (not base or base.get("capability_id", base_id) != base_id or
+                not base["activation_eligible"] or not profile["activation_eligible"] or
+                not profile["task_contracts"]):
+            return False
+        for kind in profile["task_contracts"]:
+            if kind not in base["task_contracts"]:
+                return False
+            try:
+                # Invocation resolves a preset against the base capability's task.
+                route = self.management.configuration.selection(snapshot, base_id + "/" + kind)
+            except (ConfigurationError, KeyError):
+                return False
+            if route is None and base_id not in direct_ready:
+                return False
+        return True
+
     def readiness(self) -> dict[str, Any]:
         compatibility = self.profiles[self.compatibility_profile_id]
         audit_ready = self.audit_storage_ready()
@@ -290,6 +311,12 @@ class GatewayRuntime:
                                     "provider_availability": "requires-explicit-verification-or-invocation"}
             except (OSError, ConfigurationError, KeyError):
                 management_state = {"ready": False, "failure": "model-management-unavailable"}
+        for profile_id, state in profile_states.items():
+            # Keep ready/failure as the direct binding observation for existing
+            # consumers. Policy application and live inference are separate facts.
+            state["policy_ready"] = state["ready"] if self.management is None else bool(
+                audit_ready and management_state["ready"]
+                and self._policy_ready(profile_id, ready_profile_ids, snapshot))
         return {
             # The management API must stay reachable to repair selection or
             # sign in when every selected provider is unavailable. This is API

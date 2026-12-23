@@ -7,9 +7,11 @@ import gzip
 import hashlib
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess as sp
 import sys
@@ -75,9 +77,39 @@ def copy_file(src, dst):
     require(sha(src) == sha(dst), "input changed during capture")
 
 
+def intake_snapshot(src, dst):
+    """Copy a committed SQLite view, never a mixture of live pages and journals."""
+    db = src / "requests.sqlite"
+    for path, kind in ((src, stat.S_ISDIR), (db, stat.S_ISREG)):
+        info = path.lstat()
+        require(kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                "unsafe Intake storage")
+    for sidecar in ("-journal", "-wal", "-shm"):
+        require(not (src / (db.name + sidecar)).is_symlink(), "unsafe Intake journal")
+    dst.mkdir(mode=0o700, parents=True, exist_ok=False)
+    target = dst / db.name
+    target.touch(mode=0o600, exist_ok=False)
+    deadline = time.monotonic() + 30
+
+    def progress(status, remaining, total):
+        require(time.monotonic() < deadline, "Intake snapshot timed out")
+
+    with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)) as reader:
+        with closing(sqlite3.connect(target)) as writer:
+            reader.backup(writer, pages=256, progress=progress, sleep=0.1)
+            require(writer.execute("PRAGMA quick_check").fetchall() == [("ok",)], "invalid Intake snapshot")
+            writer.execute("SELECT id, source, status, reviewer FROM requests LIMIT 0")
+
+
 def tree(src, dst):
     for base, dirs, files in os.walk(src, onerror=lambda err: sys.exit(err.errno)):
         base = Path(base)
+        if base == src and src.name == "delivery-work-session-state":
+            name = "delivery-intake-requests"
+            if name in dirs or name in files:
+                require(name in dirs, "invalid Intake directory")
+                intake_snapshot(src / name, dst / name)
+                dirs.remove(name)
         dirs[:] = [n for n in dirs if n not in IGNORED and not (base/n).is_symlink()]
         for name in files:
             p = base / name

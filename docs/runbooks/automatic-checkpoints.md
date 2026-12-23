@@ -235,3 +235,21 @@ to finish, move runner.py aside and retire only the marked notification hooks
 and unit files installed by this procedure. Reload the user manager. Preserve
 the stores, key material and journal. A previous checkpoint remains usable
 without the scheduler.
+
+## Restoring Delivery Intake
+
+The hourly host capture uses SQLite online backup for the private
+`delivery-work-session-state/delivery-intake-requests/requests.sqlite` store.
+The snapshot contains committed rows, including decisions still being applied.
+It excludes transient lock files and live journals. A missing store before
+first use is normal. Once the directory exists, damage, unsafe permissions,
+a missing database or a prolonged write conflict fails the capture.
+
+Pause submissions and stop the service before restoring. Retain the original
+directory privately. Restore the database into a fresh directory owned by the
+service user (0700 directory, 0600 file). Never overlay a live journal.
+Check that SQLite `PRAGMA quick_check` returns `ok`. Restore source records
+and receipts from the same recovery point. The service and OpenProject are
+captured separately, so compare any interrupted acceptance with the source
+and target receipt before resuming that same request. Do not send a second
+handoff. Keep submissions paused if the records disagree.

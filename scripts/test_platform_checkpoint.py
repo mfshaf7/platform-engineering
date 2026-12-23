@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import tarfile
@@ -21,6 +22,52 @@ class Checkpoint(unittest.TestCase):
         state = patch.object(b, "STATE", self.root)
         state.start()
         self.addCleanup(state.stop)
+
+    def test_intake_snapshots_only_committed_state_during_decision(self):
+        src = self.root / "delivery-work-session-state"
+        dst = self.root / "restored"
+        store = src / "delivery-intake-requests"
+        store.mkdir(parents=True, mode=0o700)
+        (store / "locks").mkdir()
+        (store / "locks" / "item.flock").touch()
+        (src / "evidence").write_text("original")
+        db = store / "requests.sqlite"
+        db.touch(mode=0o600)
+        live = sqlite3.connect(db)
+        self.addCleanup(live.close)
+        live.execute("CREATE TABLE requests(id, source, status, reviewer)")
+        live.execute("INSERT INTO requests VALUES (1, 'proposal', 'pending', NULL)")
+        live.commit()
+        live.execute("UPDATE requests SET status='accepted', reviewer='operator'")
+        self.assertTrue(Path(str(db) + "-journal").exists())
+        b.tree(src, dst)
+        live.commit()
+        copy = dst / store.name / db.name
+        self.assertEqual(list(copy.parent.iterdir()), [copy])
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(copy.parent.stat().st_mode & 0o777, 0o700)
+        restored = sqlite3.connect(copy)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.execute("SELECT * FROM requests").fetchall(), [(1, "proposal", "pending", None)])
+        self.assertEqual((dst / "evidence").read_text(), "original")
+        b.tree(src, self.root / "later")
+        later = sqlite3.connect(self.root / "later" / store.name / db.name)
+        self.addCleanup(later.close)
+        self.assertEqual(later.execute("SELECT status, reviewer FROM requests").fetchone(), ("accepted", "operator"))
+
+    def test_intake_refuses_damaged_or_redirected_source(self):
+        src = self.root / "delivery-work-session-state"
+        store = src / "delivery-intake-requests"
+        store.mkdir(parents=True, mode=0o700)
+        db = store / "requests.sqlite"
+        db.write_bytes(b"invalid database")
+        db.chmod(0o600)
+        with self.assertRaises(sqlite3.DatabaseError):
+            b.tree(src, self.root / "corrupt")
+        db.unlink()
+        db.symlink_to(self.root / "outside")
+        with self.assertRaisesRegex(RuntimeError, "unsafe Intake"):
+            b.tree(src, self.root / "redirected")
 
     def test_recovery_layout_and_report(self):
         roots = [self.root/name for name in ("primary","mirror")]
